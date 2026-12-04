@@ -24,10 +24,10 @@ import ast
 from dataclasses import dataclass, replace
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import textwrap
-from typing import Iterable, Union
+from typing import Any, Callable, Iterable, Mapping, Union
 import warnings
 
 from pygments.lexers import get_lexer_for_filename
@@ -48,24 +48,42 @@ from mentipy.questions import (
     MCQuestion,
     OpenQuestion,
     PinImageQuestion,
+    PinQuestion,
     PinTextQuestion,
     Question,
     RankingQuestion,
     ScaleQuestion,
     WordCloudQuestion,
     BLANK_LINE,
+    PIN_HEATMAP_FLOOR,
+    PIN_TEXT_HEAT_FLOOR,
+    WORDCLOUD_LAYOUT,
     inline_code_spans,
+    pin_heat_color,
+    pin_heat_grid,
+    pin_heat_opacity,
+    pin_text_heat,
+    question_from_dict,
     question_hash,
     settle_blank_lines,
+    wordcloud_font_scale,
 )
 from mentipy.store import (
     BASE_URL_CONFIG,
     DEFAULT_PORT,
     DEFAULT_QUESTION_ENVIRONMENT,
+    DEFAULT_HEATMAP_BINS,
     DEFAULT_QR_DIR,
     DEFAULT_QR_FORMAT,
     DEFAULT_SHOW_URL,
+    HEATMAP_BINS_CONFIG,
     LOCALE_CONFIG,
+    NOTES_ANSWERS_CONFIG,
+    NOTES_OPTIONS_CONFIG,
+    NOTES_RESULTS_CONFIG,
+    DEFAULT_NOTES_ANSWERS,
+    DEFAULT_NOTES_OPTIONS,
+    DEFAULT_NOTES_RESULTS,
     PORT_CONFIG,
     QUESTION_ENVIRONMENT_CONFIG,
     QR_DIR_CONFIG,
@@ -77,6 +95,7 @@ from mentipy.store import (
     Store,
     configured_setting,
     get_setting,
+    parse_since,
     repeat_warning,
     resolve_path,
 )
@@ -262,15 +281,26 @@ that sets the number, so the number cannot leak into the next label.
 Each definition line ends with [[%]], so that a snippet printed into
 running text gains no stray space.
 
+The same collector serves the results in the notes
+(\cref{sec:results-latex}), whose labels are a second table of macros,
+so the table is the collector's to be given; the slide's is the
+default.  A number reaches the group as text, so a mean can arrive
+formatted with its one decimal.
+
 <<functions>>=
-class _SlideLabels:
-    def __init__(self, catalogue: Catalogue):
+class _LabelMacros:
+    def __init__(
+        self,
+        catalogue: Catalogue,
+        macros: Mapping[str, str] = SLIDE_LABEL_MACROS,
+    ):
         self._catalogue = catalogue
+        self._macros = macros
         self._used: dict[str, None] = {}
 
-    def __call__(self, key: str, number: int | None = None) -> str:
+    def __call__(self, key: str, number: int | str | None = None) -> str:
         self._used[key] = None
-        call = "\\" + SLIDE_LABEL_MACROS[key] + "{}"
+        call = "\\" + self._macros[key] + "{}"
         if number is None:
             return call
         return f"{{\\def\\{SLIDE_NUMBER_MACRO}{{{number}}}{call}}}"
@@ -285,7 +315,7 @@ class _SlideLabels:
             key, _escape_latex, n=f"\\{SLIDE_NUMBER_MACRO}{{}}"
         )
         return (
-            f"\\providecommand{{\\{SLIDE_LABEL_MACROS[key]}}}{{{text}}}"
+            f"\\providecommand{{\\{self._macros[key]}}}{{{text}}}"
         )
 <<constants>>=
 SLIDE_NUMBER_MACRO = "mentipynumber"
@@ -350,7 +380,7 @@ special character today, so the test brings its own catalogue.
 
 <<test functions>>=
 def test_slide_label_definitions_escape_the_label_text():
-    labels = latex_module._SlideLabels(
+    labels = latex_module._LabelMacros(
         Catalogue("xx", {"slide.limit": "50% & {n} $"})
     )
 
@@ -550,7 +580,7 @@ must tell respondents whether one or several options are acceptable.
 
 <<functions>>=
 def _render_multiple_choice(
-    question: MCQuestion, labels: _SlideLabels
+    question: MCQuestion, labels: _LabelMacros
 ) -> str:
     prompt = labels(
         "slide.choose_many" if question.multi else "slide.choose_one"
@@ -639,13 +669,16 @@ LATEX_LINE_BREAK = r"\\{}"
 LATEX_OPTIONAL_ARGUMENT = "["
 <<functions>>=
 def _render_inline(text: str) -> str:
-    rendered = "".join(
+    return _finished_text(_render_code_spans(settle_blank_lines(text)))
+
+
+def _render_code_spans(settled: str) -> str:
+    return "".join(
         f"\\texttt{{{_escape_latex_code(piece)}}}"
         if code
         else _escape_latex(piece)
-        for piece, code in inline_code_spans(settle_blank_lines(text))
+        for piece, code in inline_code_spans(settled)
     )
-    return _finished_text(rendered)
 
 
 def _render_plain(text: str) -> str:
@@ -812,7 +845,7 @@ metadata, so semantic LaTeX keeps the generated handout readable when the same
 content is emitted outside a slide.
 
 <<functions>>=
-def _render_open(question: OpenQuestion, labels: _SlideLabels) -> str:
+def _render_open(question: OpenQuestion, labels: _LabelMacros) -> str:
     limit = labels("slide.characters", question.max_chars)
     return "\n".join(
         [
@@ -824,7 +857,7 @@ def _render_open(question: OpenQuestion, labels: _SlideLabels) -> str:
     )
 
 
-def _render_scale(question: ScaleQuestion, labels: _SlideLabels) -> str:
+def _render_scale(question: ScaleQuestion, labels: _LabelMacros) -> str:
     lines = [
         "\\begin{description}",
         f"\\item[{labels('slide.range')}] {question.low}--{question.high}",
@@ -859,7 +892,7 @@ that applies to every splitting mode.
 
 <<functions>>=
 def _render_word_cloud(
-    question: WordCloudQuestion, labels: _SlideLabels
+    question: WordCloudQuestion, labels: _LabelMacros
 ) -> str:
     lines = [
         "\\begin{description}",
@@ -897,7 +930,7 @@ preset order.
 
 <<functions>>=
 def _render_ranking(
-    question: RankingQuestion, labels: _SlideLabels
+    question: RankingQuestion, labels: _LabelMacros
 ) -> str:
     if question.top_n is None:
         prompt = labels("slide.rank_all")
@@ -1007,7 +1040,7 @@ announced.
 <<functions>>=
 def _pin_instruction(
     question: PinImageQuestion | PinTextQuestion,
-    labels: _SlideLabels,
+    labels: _LabelMacros,
 ) -> str:
     if question.max_pins == 1:
         instruction = labels("slide.pin_one")
@@ -1028,7 +1061,7 @@ possible for hand-edited entries) degrades to the instruction line.
 
 <<functions>>=
 def _render_pin_image(
-    question: PinImageQuestion, labels: _SlideLabels
+    question: PinImageQuestion, labels: _LabelMacros
 ) -> str:
     lines = []
     if question.image_path:
@@ -1057,7 +1090,7 @@ simply escaped body text.
 
 <<functions>>=
 def _render_pin_text(
-    question: PinTextQuestion, labels: _SlideLabels
+    question: PinTextQuestion, labels: _LabelMacros
 ) -> str:
     if question.language == "latex":
         target = question.content
@@ -1093,7 +1126,7 @@ defines [[\mentipyqrcaption]] before the first sidecar is read, as
 described in the QR module.
 
 <<functions>>=
-def _render_body(question: Question, labels: _SlideLabels) -> str:
+def _render_body(question: Question, labels: _LabelMacros) -> str:
     if isinstance(question, MCQuestion):
         return _render_multiple_choice(question, labels)
     if isinstance(question, OpenQuestion):
@@ -1117,7 +1150,9 @@ no respondent instructions (\enquote{Choose exactly one}), no answer type,
 character limit, scale range or pin instructions, and no bold, which would
 mark the prompt as something other than the surrounding text.  A prompt that
 only makes sense together with its options (\enquote{which of these holds?})
-is therefore the author's to rephrase.
+is therefore the author's to rephrase, or the deck asks for the options in its
+notes (\cref{sec:notes-keywords}), which is a choice the deck makes and not the
+default.
 
 The prompt/body wrapper is the one place where the configured question
 environment takes effect.  Keeping it inside the shared content renderer means
@@ -1125,6 +1160,10 @@ every outer layout receives the same semantics: either the content is wrapped in
 the caller's environment, or it falls back to a bold prompt followed by the
 question-specific instructions.  With [[transparent]] there is no body and no
 bold: the prompt alone, wrapped in the environment when one is configured.
+A deck can ask for the options in its notes (\cref{sec:notes-keywords}),
+which then come as the transparent rendering's [[body]], a paragraph
+after the prompt and inside the same environment, since they are part of
+the question.
 The prompt keeps its inline code (\cref{sec:inline-code}) in either
 case, as the options do.  The definitions of the body's labels
 (\cref{sec:slide-labels}) come first, before the environment opens, so
@@ -1138,10 +1177,13 @@ def _render_question_content(
     *,
     transparent: bool = False,
     catalogue: Catalogue = ENGLISH,
+    body: str = "",
 ) -> str:
     prompt = _render_inline(question.text)
 
     if transparent:
+        if body:
+            prompt = f"{prompt}\n\n{body}"
         if environment:
             return (
                 f"\\begin{{{environment}}}\n"
@@ -1150,7 +1192,7 @@ def _render_question_content(
             )
         return prompt
 
-    labels = _SlideLabels(catalogue)
+    labels = _LabelMacros(catalogue)
     body = _render_body(question, labels)
     definitions = labels.definitions()
     if environment:
@@ -1263,6 +1305,7 @@ def test_the_store_keeps_the_text_the_author_wrote(tmp_path, monkeypatch):
 @
 
 \section{Layout renderers}
+\label{sec:article-layout}
 
 The slide layout is QR-first: respondents should be able to scan from the
 projector, so the QR sidecar lives in its own Beamer column next to the
@@ -1296,14 +1339,57 @@ text's own weight (no options, no form instructions).  It prints the
 respondent URL as text only when requested, making [[show_url]] a real
 privacy/control knob for QR-less outputs.
 
+A deck can ask for more in its notes (\cref{sec:notes-keywords}): the
+options of the question, or the results of the poll
+(\cref{sec:results-latex}).  The request reaches the renderers as one
+small value, built where the question is registered, since only there
+is it known whether the question has answers and whether this is its
+first ask.  Its default asks for nothing, which is what every layout
+rendered before.  It also carries what the pictures of the results need
+(\cref{sec:results-pictures}): the QR directory, which they share with
+the QR code, and a pin image's bytes.
+
+<<functions>>=
+@dataclass(frozen=True)
+class _NotesAddition:
+    results: Mapping[str, Any] | None = None
+    answers: bool = False
+    options: bool = False
+    picture_dir: Path | None = None
+    image: bytes | None = None
+
+
+_NO_NOTES = _NotesAddition()
+@
+
+The options belong to the question, so they go with the prompt, inside
+the question's environment when there is one
+([[_render_question_content]]).  The results are what the class made of
+it and come after, before the URL line, whose [[\small]] would
+otherwise shrink them.  When there are results to show the options are
+left out, since the table names every option.
+
 <<functions>>=
 def _render_article_question(
     question: Question,
     url: str,
     environment: str | None,
     show_url: bool,
+    *,
+    catalogue: Catalogue = ENGLISH,
+    notes: _NotesAddition = _NO_NOTES,
 ) -> str:
-    parts = [_render_question_content(question, environment, transparent=True)]
+    options = ""
+    if notes.options and notes.results is None:
+        options = _render_notes_options(question)
+    parts = [
+        _render_question_content(
+            question, environment, transparent=True, body=options
+        )
+    ]
+
+    if notes.results is not None:
+        parts.append(_notes_results(notes, catalogue))
 
     if show_url:
         parts.append(
@@ -1311,12 +1397,48 @@ def _render_article_question(
         )
 
     return "\n".join(parts)
+
+
+def _notes_results(notes: _NotesAddition, catalogue: Catalogue) -> str:
+    rendered = results_latex(
+        notes.results,
+        catalogue=catalogue,
+        answers=notes.answers,
+        picture_dir=notes.picture_dir,
+        image=notes.image,
+    )
+    return "\\par\\medskip\n" + rendered.rstrip("\n")
+@
+
+The options in the notes are the slide's options without the slide's
+words around them: no \enquote{Choose exactly one} and no type of
+question, since the notes are not a form.  Multiple-choice and ranking
+options are a list, escaped as on the slide, with its guard for an
+option that starts with a bracket (\cref{sec:inline-code}); a ranking's
+list is not numbered, because a number would read as the order the
+class chose.  A scale is its range, with the end labels where it has
+them.  The other kinds have nothing to choose from.
+
+<<functions>>=
+def _render_notes_options(question: Question) -> str:
+    if isinstance(question, (MCQuestion, RankingQuestion)):
+        return _itemize(
+            [_render_inline(option) for option in question.options]
+        ).rstrip("\n")
+    if isinstance(question, ScaleQuestion):
+        return (
+            f"{_scale_end(question.low, question.low_label)} -- "
+            f"{_scale_end(question.high, question.high_label)}"
+        )
+    return ""
 @
 
 The article-with-QR layout uses minipages instead of Beamer columns so it works
 in ordinary LaTeX documents.  The zero-height vertical alignment markers keep
 the top of the question text and the QR block aligned even when the surrounding
-document has different paragraph spacing.
+document has different paragraph spacing.  It shows the question's options
+already, as the slide does, so of the notes it takes only the results, after
+its block.
 
 <<functions>>=
 def _render_article_qr_question(
@@ -1325,6 +1447,7 @@ def _render_article_qr_question(
     environment: str | None,
     *,
     catalogue: Catalogue,
+    notes: _NotesAddition = _NO_NOTES,
 ) -> str:
     parts = [
         "\\noindent",
@@ -1339,12 +1462,16 @@ def _render_article_qr_question(
         "\\end{minipage}",
         "\\par\\medskip",
     ]
+    if notes.results is not None:
+        parts.append(_notes_results(notes, catalogue))
     return "\n".join(parts)
 @
 
 The automatic layout targets Beamer sources that also produce an article.  It
 does not invent a third rendering; it combines the projector-friendly slide
-branch with the compact article branch behind Beamer mode switches.
+branch with the compact article branch behind Beamer mode switches.  Only the
+article branch takes the notes: the slide branch is rendered exactly as without
+them.
 
 <<functions>>=
 def _render_auto_question(
@@ -1355,11 +1482,14 @@ def _render_auto_question(
     show_url: bool,
     *,
     catalogue: Catalogue,
+    notes: _NotesAddition = _NO_NOTES,
 ) -> str:
     presentation = _render_slide_question(
         question, qr_path, environment, catalogue=catalogue
     )
-    article = _render_article_question(question, url, environment, show_url)
+    article = _render_article_question(
+        question, url, environment, show_url, catalogue=catalogue, notes=notes
+    )
     return (
         "\\mode<presentation>{%\n"
         f"{presentation}\n"
@@ -1373,7 +1503,7 @@ def _render_auto_question(
 The final layout dispatcher is intentionally a straight branch table.  At this
 point validation has already limited [[layout]] to the known set, so the
 function's job is only to route the already resolved question, URL, and sidecar
-path to the correct renderer.
+path to the correct renderer.  The slide layout takes no notes at all.
 
 <<functions>>=
 def _render_question(
@@ -1385,20 +1515,2092 @@ def _render_question(
     show_url: bool,
     layout: str = DEFAULT_LAYOUT,
     catalogue: Catalogue = ENGLISH,
+    notes: _NotesAddition = _NO_NOTES,
 ) -> str:
     if layout == "slide":
         return _render_slide_question(
             question, qr_path, environment, catalogue=catalogue
         )
     if layout == "article":
-        return _render_article_question(question, url, environment, show_url)
+        return _render_article_question(
+            question, url, environment, show_url,
+            catalogue=catalogue, notes=notes,
+        )
     if layout == "article+qr":
         return _render_article_qr_question(
-            question, qr_path, environment, catalogue=catalogue
+            question, qr_path, environment, catalogue=catalogue, notes=notes
         )
     return _render_auto_question(
-        question, qr_path, url, environment, show_url, catalogue=catalogue
+        question, qr_path, url, environment, show_url,
+        catalogue=catalogue, notes=notes,
     )
+@
+
+\section{Results in LaTeX}
+\label{sec:results-latex}
+
+The notes of a lecture are read after it, by the students as a record of
+what the class answered and by the lecturer looking back, perhaps a year
+later.  For both, the prompt alone (\cref{sec:article-layout}) tells half
+the story; what the room answered is the other half.  This section turns
+the results of one question, the dictionary [[Store.results]] returns,
+into LaTeX for the notes.  Two callers use it.  The helpers print it
+right after the prompt in the article half of a deck when asked to
+(\cref{sec:notes-keywords}), and [[poll_results]] (\cref{sec:poll-results})
+returns it on its own, for an author who wants the answers after the
+discussion rather than next to the question.
+
+Two rules shape what comes out.  The first is privacy: the notes are
+handed to students, and a free-text answer can say anything about anyone
+in the room, so the renderer prints a summary by default (counts, bars,
+means, the number of pins) and the respondents' own words only when the
+caller asks for them with [[answers=True]].  The second is portability:
+the output must go into any document that already compiles a deck,
+Beamer or [[beamerarticle]] or a plain [[article]], so it uses nothing
+beyond the \LaTeX{} kernel, [[tabular]] and [[\rule]] for the bars, and
+no package of its own.  It is inline material, not a float: a table
+that floats away from its question to the top of the next page loses
+the one thing that explains it, and a reader of the notes would find
+the answers to one question next to the prompt of another.
+
+Every word of Mentipy's in the output is a label macro, as on the slide
+(\cref{sec:slide-labels}), so a deck can reword it and the catalogue
+translates it (\cref{chap:catalogue}).  The labels of the notes have a
+table of their own, which keeps a slide snippet from defining them and
+lets the two sets be checked separately.
+
+<<constants>>=
+NOTES_LABEL_MACROS = {
+    "notes.answered": "mentipyclassanswered",
+    "notes.answered_one": "mentipyclassansweredone",
+    "notes.respondents": "mentipyrespondentshare",
+    "notes.mean": "mentipyresultsmean",
+    "notes.median": "mentipyresultsmedian",
+    "notes.std": "mentipyresultsstd",
+    "notes.mean_rank": "mentipymeanrank",
+    "notes.ranked_by": "mentipyrankedby",
+    "notes.mean_length": "mentipymeanlength",
+    "notes.file": "mentipyanswerfile",
+    "notes.image": "mentipyanswerimage",
+    "notes.words": "mentipywordscounted",
+    "notes.distinct": "mentipydifferentwords",
+    "notes.pins": "mentipypinsplaced",
+    "notes.comments": "mentipypincomments",
+}
+@
+
+As for the slide, every message needs a macro, and every macro must be a
+control word of its own.  A notes macro must not share a name with a
+slide macro either, or one surface's [[\providecommand]] would decide
+the other's words.
+
+<<test functions>>=
+def test_every_notes_message_has_its_own_macro():
+    notes_keys = {key for key in MESSAGES if key.startswith("notes.")}
+    names = list(NOTES_LABEL_MACROS.values())
+
+    assert set(NOTES_LABEL_MACROS) == notes_keys
+    assert len(set(names)) == len(names)
+    assert all(name.isalpha() for name in names)
+    assert not set(names) & set(SLIDE_LABEL_MACROS.values())
+@
+
+\subsection{The renderer}
+
+[[results_latex]] is public because the export command (and any script
+of an author's) can give it a store's results directly.  It returns
+nothing when nobody has answered: a lead line announcing zero responses
+would only tell the reader of the notes that the question went unasked,
+which is the author's to say, if at all.  The question comes back from
+the dictionary rather than as an argument, so the results and the
+options they count can never belong to two different questions.  The
+label definitions are written last but placed first, since only the
+rendering of the body knows which labels it used.
+
+Two kinds draw a picture, a word cloud and the heat map over a pin
+image, and a picture is a file that the LaTeX includes.  A call that
+gives no directory for them stays pure and gets the text forms instead
+(\cref{sec:results-pictures}); the image of a pin question comes as its
+bytes, so the renderer never needs the store.
+
+<<functions>>=
+def results_latex(
+    results: Mapping[str, Any],
+    *,
+    catalogue: Catalogue = ENGLISH,
+    answers: bool = False,
+    picture_dir: str | Path | None = None,
+    picture_path: str | Path | None = None,
+    image: bytes | None = None,
+) -> str:
+    """Return LaTeX that shows `results`, as `Store.results` returns them.
+
+    The LaTeX needs no package beyond what a Beamer or article document
+    already has.  It is empty when nobody answered.  The respondents'
+    own words (open answers, pin comments) are left out unless
+    `answers` is true, since notes are usually handed out.
+
+    A word cloud and a pin image's heat map are drawn as PNG files in
+    `picture_dir` (resolved against the base directory) and included
+    as `picture_path` (default `picture_dir`) names them; `image` is
+    the pin image's bytes.  Without `picture_dir` they are left as
+    text.  Graphics need `graphicx` and colours `color` or `xcolor`;
+    without them the LaTeX falls back to plain text.
+    """
+
+    if not results["total"]:
+        return ""
+    question = question_from_dict(results["question"])
+    labels = _LabelMacros(catalogue, NOTES_LABEL_MACROS)
+    pictures = _Pictures.chosen(
+        results["url_prefix"], picture_dir, picture_path, image
+    )
+    lead = _results_lead(results["total"], labels)
+    body = _results_body(
+        question, results, labels, answers=answers, pictures=pictures
+    )
+    return labels.definitions() + lead + body
+@
+
+The lead line says whose answers these are and how many.  It opens a
+paragraph of its own, so that it does not run on from the prompt or from
+whatever the author printed before it.
+
+<<functions>>=
+def _results_lead(total: int, labels: _LabelMacros) -> str:
+    if total == 1:
+        lead = labels("notes.answered_one")
+    else:
+        lead = labels("notes.answered", total)
+    return f"\\par\\noindent {lead}\\par\n"
+@
+
+Each kind of question has its own summary, and the dispatch is a chunk
+that each kind's subsection below extends with its own case.  A kind
+without a case gets the lead line alone, which is still true.
+
+<<functions>>=
+def _results_body(
+    question: Question,
+    results: Mapping[str, Any],
+    labels: _LabelMacros,
+    *,
+    answers: bool,
+    pictures: _Pictures,
+) -> str:
+    <<results body of each kind>>
+    return ""
+@
+
+Three pieces of layout recur.  A table with a bar is three columns: the
+text in a [[p]] column, so that a long option wraps instead of running
+off the page, the bar, and the count.  [[\linewidth]] in the column
+specification is the line's width when the table starts, so the bar's
+length is a share of the text width whatever the column holds.  A
+wrapping column justifies its text, and a narrow one then stretches its
+spaces wide, so each cell starts with [[\raggedright]].  That macro
+redefines [[\\]], which in a [[tabular]] also ends the row; the rows
+therefore end with [[\tabularnewline]], the kernel's name for the end of
+a row that no paragraph setting redefines.  The third piece is a list,
+which must not be empty: an [[itemize]] without an [[\item]] stops the
+build.
+
+<<constants>>=
+NOTES_BAR_COLUMNS = r"@{}p{0.45\linewidth}@{\quad}l@{\quad}r@{}"
+NOTES_BAR_WIDTH = 0.3
+NOTES_BAR_HEIGHT = "1ex"
+<<functions>>=
+def _results_table(columns: str, rows: list[list[str]]) -> str:
+    lines = [f"\\noindent\\begin{{tabular}}{{{columns}}}"]
+    lines.extend(" & ".join(row) + "\\tabularnewline" for row in rows)
+    lines.append("\\end{tabular}\\par")
+    return "\n".join(lines) + "\n"
+
+
+def _bar(share: float) -> str:
+    width = max(0.0, min(share, 1.0)) * NOTES_BAR_WIDTH
+    return f"\\rule{{{width:.3f}\\linewidth}}{{{NOTES_BAR_HEIGHT}}}"
+
+
+def _count_and_share(count: int, percentage: float) -> str:
+    return f"{count} ({percentage:.0f}\\,\\%)"
+
+
+def _itemize(items: list[str]) -> str:
+    if not items:
+        return ""
+    lines = ["\\begin{itemize}"]
+    lines.extend(f"\\item {item}" for item in items)
+    lines.append("\\end{itemize}")
+    return "\n".join(lines) + "\n"
+@
+
+Nobody answering gives nothing at all, and the store's own results are
+what the renderer reads, so the tests below record real answers in a
+real store.
+
+<<test functions>>=
+def _answered(tmp_path, question, *values):
+    store = Store(tmp_path / "mentipy.json", min_prefix=4)
+    store.register(question)
+    full_hash = question_hash(question)
+    for value in values:
+        store.record(full_hash, value)
+    return store.results(full_hash)
+
+
+def test_results_latex_is_empty_without_answers(tmp_path):
+    results = _answered(tmp_path, MCQuestion("Which?", ("A", "B")))
+
+    assert results_latex(results) == ""
+
+
+def test_the_lead_line_counts_the_responses(tmp_path):
+    one = _answered(tmp_path, OpenQuestion("Why?"), "Because")
+    two = _answered(tmp_path / "b", OpenQuestion("Why?"), "a", "b")
+
+    assert (
+        "\\providecommand{\\mentipyclassansweredone}"
+        "{How the class answered (one response):}%\n" in results_latex(one)
+    )
+    assert "\\par\\noindent \\mentipyclassansweredone{}\\par\n" in (
+        results_latex(one)
+    )
+    assert (
+        "\\par\\noindent "
+        "{\\def\\mentipynumber{2}\\mentipyclassanswered{}}\\par\n"
+        in results_latex(two)
+    )
+@
+
+\subsection{What the respondents wrote}
+\label{sec:respondent-text}
+
+The lecturer's own text reaches the slide as it is, and a character that
+[[pdflatex]] cannot set (an emoji, a control character) stops the build:
+a known limit, but the lecturer's to see and to fix in their own source.
+The notes print the respondents' text too: the words of a word cloud by
+default, open answers and pin comments when asked.  There nobody can fix
+the source, since it is the answer log, and one emoji from one student
+would stop the lecturer's whole notes with \enquote{Unicode character not
+set up}, at every build, until the answer was deleted by hand.  So every
+string a respondent wrote passes through [[_typesettable]] before it is
+escaped, and a character that [[pdflatex]] cannot set becomes a question
+mark.  The mark is visible, so a reader can tell that something stood
+there, and it is plain ASCII, so it cannot fail in turn.  The answer log
+keeps what was written; only the notes see the mark.
+
+Which characters can be set depends on the document, so the list is
+what a document gets by default.  \LaTeX's UTF-8 support maps a
+character to a command through a [[.dfu]] file per font encoding, and
+the kernel preloads them; [[utf8enc.dfu]] holds every mapping of the
+distribution.  A mapping is not enough, though: under the OT1 encoding,
+the default of an [[article]] and of Beamer, [[\DJ]] and the guillemets
+have no glyph, and their mappings stop the build too.
+[[PDFLATEX_TEXT_RANGES]] is therefore the set of characters above ASCII
+that the [[.dfu]] files of the base distribution
+([[ot1enc]], [[t1enc]], [[ts1enc]], [[omsenc]] and [[utf8enc]]) declare
+and that compiled without an error in an [[article]] under OT1 and under
+T1, a Beamer deck and a [[beamerarticle]] document, in \TeX{} Live 2025.
+Swedish and the other Latin-script languages of Western Europe are in
+it, typographic quotes and dashes are, and Greek and Cyrillic are not,
+since a default document has no font for them.  The list is a probe of
+one \TeX{} Live rather than a reading of every package a deck may load,
+so a deck with more fonts loses characters it could have set; the
+opposite error, a character on the list that stops a build, is what the
+real build below checks for, with every character of the list in it.
+
+Line breaks are kept, since the blank-line rule (\cref{sec:blank-lines})
+reads them, and so is the tab, which \TeX{} reads as a space.  The
+Unicode line and paragraph separators and the C1 next-line character are
+line breaks too, which a phone's keyboard can type, so they become one;
+every other control character, a lone surrogate, a character for
+private use and one no table maps becomes the mark.
+
+<<constants>>=
+PDFLATEX_TEXT_RANGES = tuple(
+    tuple(int(end, 16) for end in span.split("-"))
+    for span in """
+    00A0-00AA 00AC-00BA 00BC-00CF 00D1-00DD 00DF-00EF 00F1-00FD 00FF-0103
+    0106-010F 0112-0117 011A-0125 0128-012D 0130-0137 0139-013E 0141-0148
+    014C-0165 0168-0171 0174-017E 0192-0192 01C4-01D4 01E2-01E3 01E6-01E9
+    01F0-01F0 01F4-01F5 0218-021B 0232-0233 0237-0237 02C6-02C7 02D8-02D9
+    02DC-02DD 0E3F-0E3F 1E02-1E03 1E0D-1E0D 1E1E-1E21 1E25-1E25 1E30-1E31
+    1E37-1E37 1E43-1E43 1E45-1E45 1E47-1E47 1E5B-1E5B 1E63-1E63 1E6D-1E6D
+    1E8E-1E91 1E9E-1E9E 1EF2-1EF3 200C-200C 2010-2016 2018-2019 201C-201D
+    2020-2022 2026-2026 2030-2031 203B-203B 203D-203D 2044-2044 204E-204E
+    2052-2052 20A1-20A1 20A4-20A4 20A6-20A6 20A9-20A9 20AB-20AC 20B1-20B1
+    2103-2103 2116-2117 211E-211E 2120-2120 2122-2122 2126-2127 212E-212E
+    2190-2193 2329-232A 2422-2423 25E6-25E6 25EF-25EF 266A-266A 27E8-27E9
+    3008-3009 FB00-FB06 FEFF-FEFF
+    """.split()
+)
+PDFLATEX_TEXT = frozenset(
+    chr(code)
+    for low, high in PDFLATEX_TEXT_RANGES
+    for code in range(low, high + 1)
+)
+RESPONDENT_LINE_BREAKS = frozenset("\u0085\u2028\u2029")
+UNSETTABLE_MARK = "?"
+<<functions>>=
+def _typesettable(text: str) -> str:
+    return "".join(_typesettable_character(char) for char in text)
+
+
+def _typesettable_character(char: str) -> str:
+    if char in "\n\r\t" or " " <= char <= "~" or char in PDFLATEX_TEXT:
+        return char
+    if char in RESPONDENT_LINE_BREAKS:
+        return "\n"
+    return UNSETTABLE_MARK
+@
+
+Each kind of character gets what the rule says: Swedish letters, quotes
+and the euro stay, an emoji, Greek, a combining accent, a surrogate,
+private use and control characters become the mark, and the separators
+become line breaks that the blank-line rule can read.
+
+<<test functions>>=
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Smörgåsbord, Ærø, ß", "Smörgåsbord, Ærø, ß"),
+        ("café – “quoted” €5 ½", "café – “quoted” €5 ½"),
+        ("a\tb\r\nc\n\nd", "a\tb\r\nc\n\nd"),
+        ("ok \U0001f600!", "ok ?!"),
+        ("\u03b1 + \u03b2", "? + ?"),
+        ("e\u0301", "e?"),
+        ("x\ud800y", "x?y"),
+        ("\ue000", "?"),
+        ("bell\x07 escape\x1b[0m del\x7f c1\x9b", "bell? escape?[0m del? c1?"),
+        ("a\u2028\u2028b\u2029c\x85d", "a\n\nb\nc\nd"),
+        ("« »", "? ?"),
+    ],
+)
+def test_respondent_text_keeps_what_pdflatex_can_set(text, expected):
+    assert latex_module._typesettable(text) == expected
+
+
+def test_every_kind_of_respondent_text_is_made_typesettable(tmp_path):
+    rough = "Hej \U0001f600 \u03b1\x07"
+    open_answers = _answered(
+        tmp_path / "open", OpenQuestion("Why?"),
+        rough, f"Text: {rough}\n\nFile ü\U0001f600.py:\nprint(1)\n",
+        f"![{rough}](https://x.test/a.png)",
+    )
+    pins = _answered(
+        tmp_path / "pins",
+        PinTextQuestion("Where?", "x = 1", allow_comment=True),
+        [{"x": 0.1, "y": 0.1, "comment": rough}],
+    )
+    cloud = _answered(
+        tmp_path / "cloud",
+        WordCloudQuestion("Words?", separators=",", render="table"),
+        "smörgås\U0001f600,\u03b2-test",
+    )
+
+    listed = results_latex(open_answers, answers=True)
+    assert listed.count("Hej ? ??") == 3
+    assert "(\\mentipyanswerfile{}: ü?.py)" in listed
+    assert "Hej ? ??" in results_latex(pins, answers=True)
+    table = results_latex(cloud, answers=True)
+    assert "\\raggedright smörgås? & " in table
+    assert "\\raggedright ?-test & " in table
+    assert "\U0001f600" not in listed + table and "\u03b1" not in listed + table
+@
+
+\subsection{Multiple choice}
+
+A multiple-choice question is a row per option, in the order of the
+slide, so a reader can match the rows to the options they saw.  The
+option is typeset as on the slide (\cref{sec:inline-code}), with its code
+spans and line breaks, the bar is the option's share of the
+respondents, and the most chosen option is in bold, every one of them
+if several tie: a tie is what the class did, and picking one would
+invent a winner.  The bold needs a count above zero, since answers out
+of the options' range are not counted and could leave every count at
+zero.  For a question that takes several answers the shares add up to
+more than a hundred, which a reader would take for an error unless a
+line says why.
+
+<<functions>>=
+def _mc_results_latex(
+    question: MCQuestion,
+    results: Mapping[str, Any],
+    labels: _LabelMacros,
+) -> str:
+    counts = results["counts"]
+    top = max(counts, default=0)
+    rows = []
+    for option, count, percentage in zip(
+        question.options, counts, results["percentages"]
+    ):
+        text = _render_inline(option)
+        if count == top and top > 0:
+            text = f"\\textbf{{{text}}}"
+        rows.append([
+            f"\\raggedright {text}",
+            _bar(percentage / 100),
+            _count_and_share(count, percentage),
+        ])
+    table = _results_table(NOTES_BAR_COLUMNS, rows)
+    if question.multi:
+        table += f"\\noindent\\emph{{{labels('notes.respondents')}}}\\par\n"
+    return table
+<<results body of each kind>>=
+if isinstance(question, MCQuestion):
+    return _mc_results_latex(question, results, labels)
+@
+
+Let's check the rows with options that need every kind of care: code,
+the characters \LaTeX{} reserves, a bracket at the start and a blank
+line.  The modal option is in bold, the others are not, and a bar's
+length is its share of the bar width.
+
+<<test functions>>=
+def test_mc_results_give_each_option_a_bar_and_a_count(tmp_path):
+    question = MCQuestion(
+        "Which?", ("Yes", "`len(xs)`", "50% _x_ #1 {y}", "[1, 2", "a\n\nb")
+    )
+    results = _answered(tmp_path, question, 0, 0, 1)
+
+    rendered = results_latex(results)
+
+    assert (
+        "\\raggedright \\textbf{Yes} & \\rule{0.200\\linewidth}{1ex}"
+        " & 2 (67\\,\\%)\\tabularnewline" in rendered
+    )
+    assert (
+        "\\raggedright \\texttt{len(xs)} & \\rule{0.100\\linewidth}{1ex}"
+        " & 1 (33\\,\\%)\\tabularnewline" in rendered
+    )
+    assert "\\raggedright 50\\% \\_x\\_ \\#1 \\{y\\} & " in rendered
+    assert "\\raggedright {}[1, 2 & \\rule{0.000\\linewidth}{1ex}" in rendered
+    assert "\\raggedright a\\\\{}b & " in rendered
+    assert "0 (0\\,\\%)" in rendered
+    assert "mentipyrespondentshare" not in rendered
+
+
+def test_mc_results_bold_every_tied_option_and_explain_several_answers(
+    tmp_path,
+):
+    question = MCQuestion("Which?", ("A", "B", "C"), multi=True)
+    results = _answered(tmp_path, question, [0, 1], [0, 1], [2])
+
+    rendered = results_latex(results)
+
+    assert "\\raggedright \\textbf{A} & " in rendered
+    assert "\\raggedright \\textbf{B} & " in rendered
+    assert "\\raggedright C & " in rendered
+    assert "\\noindent\\emph{\\mentipyrespondentshare{}}\\par" in rendered
+    assert "\\providecommand{\\mentipyrespondentshare}{Each" in rendered
+@
+
+\subsection{Scales}
+
+A scale is a row per value from the low end to the high, with the end
+labels at the two ends, the way the respondents saw the range.  Every
+value gets its row, also one nobody chose, since a gap in the middle of
+a scale is part of the answer.  The statistics follow on one line, each
+with one decimal and the decimal point the page has in any language, as
+on the results page.  The counts come from the store with numbers as
+keys, and the lookup also accepts them as text, the form they take in
+JSON, so results read back from an export render the same.
+
+<<functions>>=
+def _scale_end(value: int, label: str) -> str:
+    if not label:
+        return str(value)
+    return f"{value} ({_render_plain(label)})"
+
+
+def _scale_results_latex(
+    question: ScaleQuestion,
+    results: Mapping[str, Any],
+    labels: _LabelMacros,
+) -> str:
+    counts = results["counts"]
+    total = results["total"]
+    rows = []
+    for value in range(question.low, question.high + 1):
+        count = counts.get(value, counts.get(str(value), 0))
+        text = str(value)
+        if value == question.low:
+            text = _scale_end(value, question.low_label)
+        elif value == question.high:
+            text = _scale_end(value, question.high_label)
+        share = count / total
+        rows.append([
+            f"\\raggedright {text}",
+            _bar(share),
+            _count_and_share(count, share * 100),
+        ])
+    table = _results_table(NOTES_BAR_COLUMNS, rows)
+    if results.get("mean") is None:
+        return table
+    statistics = ", ".join(
+        labels(key, f"{results[field]:.1f}")
+        for key, field in NOTES_SCALE_STATISTICS
+    )
+    return table + f"\\noindent {statistics}.\\par\n"
+<<constants>>=
+NOTES_SCALE_STATISTICS = (
+    ("notes.mean", "mean"),
+    ("notes.median", "median"),
+    ("notes.std", "stddev"),
+)
+<<results body of each kind>>=
+if isinstance(question, ScaleQuestion):
+    return _scale_results_latex(question, results, labels)
+@
+
+The answers below have mean 2.5, median 2 and a population standard
+deviation of exactly 1.5, so every number is known, and the value three,
+which nobody chose, still has its row.
+
+<<test functions>>=
+def test_scale_results_have_every_value_and_the_statistics(tmp_path):
+    question = ScaleQuestion(
+        "Pace?", low_label="Too slow", high_label="[too] 100% fast"
+    )
+    results = _answered(tmp_path, question, 1, 2, 2, 5)
+
+    rendered = results_latex(results)
+
+    assert "\\raggedright 1 (Too slow) & \\rule{0.075\\linewidth}{1ex}" in (
+        rendered
+    )
+    assert "\\raggedright 2 & \\rule{0.150\\linewidth}{1ex}" in rendered
+    assert "\\raggedright 3 & \\rule{0.000\\linewidth}{1ex} & 0 (0" in (
+        rendered
+    )
+    assert "\\raggedright 5 ({}[too] 100\\% fast) & " in rendered
+    assert (
+        "\\noindent {\\def\\mentipynumber{2.5}\\mentipyresultsmean{}}, "
+        "{\\def\\mentipynumber{2.0}\\mentipyresultsmedian{}}, "
+        "{\\def\\mentipynumber{1.5}\\mentipyresultsstd{}}.\\par"
+    ) in rendered
+@
+
+Results read back from JSON, as [[mentipy export]] writes them, have
+the values as text and must give the same table.
+
+<<test functions>>=
+def test_scale_results_read_back_from_json_render_the_same(tmp_path):
+    results = _answered(tmp_path, ScaleQuestion("Pace?"), 1, 2, 2, 5)
+
+    read_back = json.loads(json.dumps(results))
+
+    assert results_latex(read_back) == results_latex(results)
+@
+
+\subsection{Rankings}
+
+A ranking is a row per option in the class's order, best first, with the
+mean rank it got and how many respondents ranked it.  The order is the
+store's, its [[order]] key, so the notes agree with the results page,
+and an option nobody ranked, possible when only a top few are asked for,
+comes last with a dash for its mean rather than a number nobody gave it.
+A bar would say little here, as a low mean is the good end, so this
+table has numbers only, under a header row that names them.
+
+<<constants>>=
+NOTES_RANK_COLUMNS = r"@{}p{0.55\linewidth}@{\quad}r@{\quad}r@{}"
+<<functions>>=
+def _ranking_results_latex(
+    question: RankingQuestion,
+    results: Mapping[str, Any],
+    labels: _LabelMacros,
+) -> str:
+    rows = [["", labels("notes.mean_rank"), labels("notes.ranked_by")]]
+    for index in results["order"]:
+        mean = results["mean_ranks"][index]
+        rows.append([
+            f"\\raggedright {_render_inline(question.options[index])}",
+            "--" if mean is None else f"{mean:.1f}",
+            str(results["rank_counts"][index]),
+        ])
+    return _results_table(NOTES_RANK_COLUMNS, rows)
+<<results body of each kind>>=
+if isinstance(question, RankingQuestion):
+    return _ranking_results_latex(question, results, labels)
+@
+
+<<test functions>>=
+def test_ranking_results_follow_the_class_order_with_unranked_last(
+    tmp_path,
+):
+    question = RankingQuestion("Order?", ("A", "`b_c`", "C", "D"), top_n=2)
+    results = _answered(tmp_path, question, [1, 0], [1, 2])
+
+    rendered = results_latex(results)
+
+    rows = [
+        line for line in rendered.splitlines()
+        if line.endswith("\\tabularnewline")
+    ]
+    assert rows == [
+        " & \\mentipymeanrank{} & \\mentipyrankedby{}\\tabularnewline",
+        "\\raggedright \\texttt{b\\_c} & 1.0 & 2\\tabularnewline",
+        "\\raggedright A & 2.0 & 1\\tabularnewline",
+        "\\raggedright C & 2.0 & 1\\tabularnewline",
+        "\\raggedright D & -- & 0\\tabularnewline",
+    ]
+@
+
+\subsection{Open answers}
+
+An open question is summarised by the mean length of its answers, the
+number the results page leads with too.  The answers themselves come
+only with [[answers=True]], as a list, each set like the respondent
+wrote it: the answer box takes Markdown, so a code span in backticks is
+code here as on the page ([[_render_code_spans]] is the inline renderer
+without its finishing step), and a blank line is a line break
+(\cref{sec:blank-lines}).  Before any of that, the answer loses the
+characters that [[pdflatex]] cannot set (\cref{sec:respondent-text}).
+
+What a respondent attached is named, never printed.  An uploaded file
+is stored after the text, as [[Text: ...]], a blank line and
+[[File name:]] with the file's body, or as [[File name:]] alone when
+there was no text, as the server's parser of submitted answers writes
+it; the notes show the
+text and the file's name, since a program pasted into the lecture notes
+is not what a list of answers is for.  An image in the Markdown,
+[[![alt](address)]], becomes its description, or the last part of its
+address when it has none: the notes cannot fetch it at build time, and
+an address to somebody's picture should not reach a handout.  The
+markers are read back with patterns anchored at the start, so a text
+answer that merely mentions a file somewhere is left alone; one that
+starts with the very marker is read as a file, which only a respondent
+imitating the format would meet.
+
+<<imports>>=
+import re
+<<constants>>=
+OPEN_ANSWER_WITH_FILE = re.compile(r"\AText: (.*?)\n\nFile ([^\n]*):\n", re.S)
+OPEN_ANSWER_FILE_ONLY = re.compile(r"\AFile ([^\n]*):\n")
+MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\(\s*([^)\s]*)[^)]*\)")
+<<functions>>=
+def _open_answer_parts(value: str) -> tuple[str, str | None]:
+    with_file = OPEN_ANSWER_WITH_FILE.match(value)
+    if with_file:
+        return with_file.group(1), with_file.group(2)
+    file_only = OPEN_ANSWER_FILE_ONLY.match(value)
+    if file_only:
+        return "", file_only.group(1)
+    return value, None
+
+
+def _answer_text_latex(text: str, labels: _LabelMacros) -> str:
+    settled = settle_blank_lines(text)
+    pieces = []
+    start = 0
+    for image in MARKDOWN_IMAGE.finditer(settled):
+        pieces.append(_render_code_spans(settled[start:image.start()]))
+        name = image.group(1).strip() or (
+            PurePosixPath(urlsplit(image.group(2)).path).name
+            or image.group(2)
+        )
+        pieces.append(f"({labels('notes.image')}: {_escape_latex(name)})")
+        start = image.end()
+    pieces.append(_render_code_spans(settled[start:]))
+    return _finished_text("".join(pieces))
+
+
+def _open_answer_latex(value: str, labels: _LabelMacros) -> str:
+    text, filename = _open_answer_parts(_typesettable(value))
+    parts = []
+    if text.strip():
+        parts.append(_answer_text_latex(text, labels))
+    if filename is not None:
+        parts.append(f"({labels('notes.file')}: {_escape_latex(filename)})")
+    return " ".join(parts)
+@
+
+The summary and the list are then one paragraph and one [[itemize]].
+An answer with nothing in it, which the form allows, would be an empty
+bullet, so it is left out of the list; it still counts in the lead line,
+since the respondent did answer.
+
+<<functions>>=
+def _open_results_latex(
+    results: Mapping[str, Any],
+    labels: _LabelMacros,
+    *,
+    answers: bool,
+) -> str:
+    length = labels("notes.mean_length", f"{results['avg_length']:.1f}")
+    rendered = f"\\noindent {length}\\par\n"
+    if answers:
+        rendered += _itemize([
+            item
+            for answer in results["answers"]
+            if (item := _open_answer_latex(answer["value"], labels))
+        ])
+    return rendered
+<<results body of each kind>>=
+if isinstance(question, OpenQuestion):
+    return _open_results_latex(results, labels, answers=answers)
+@
+
+The summary must hold none of the respondents' words, and the list must
+hold each of them escaped, with files and images named and their
+contents left out.
+
+<<test functions>>=
+NASTY_ANSWERS = (
+    "50% of #1 {x} \\ <b>",
+    "[1, 2",
+    "a `x_y` span",
+    "two\n\nlines",
+    "Text: see the file\n\nFile sol_1.py:\n```python\nprint(1)\n```",
+    "File notes.txt:\nsecret body",
+    "Look ![my plot](https://x.test/p_1.png) here",
+    "![](https://x.test/a%20b/pic_2.png)",
+    "",
+)
+
+
+def test_open_results_show_only_the_mean_length_by_default(tmp_path):
+    results = _answered(tmp_path, OpenQuestion("Why?"), "short", "longer one")
+
+    rendered = results_latex(results)
+
+    assert (
+        "\\noindent {\\def\\mentipynumber{7.5}\\mentipymeanlength{}}\\par"
+        in rendered
+    )
+    assert "short" not in rendered and "itemize" not in rendered
+
+
+def test_open_results_list_the_answers_escaped_when_asked(tmp_path):
+    results = _answered(
+        tmp_path, OpenQuestion("Why?", max_chars=500), *NASTY_ANSWERS
+    )
+
+    summary = results_latex(results)
+    rendered = results_latex(results, answers=True)
+
+    assert "secret" not in summary and "plot" not in summary
+    items = [
+        line[len("\\item "):]
+        for line in rendered.splitlines() if line.startswith("\\item ")
+    ]
+    assert items == [
+        "50\\% of \\#1 \\{x\\} \\textbackslash{} \\textless{}b\\textgreater{}",
+        "{}[1, 2",
+        "a \\texttt{x\\_y} span",
+        "two\\\\{}lines",
+        "see the file (\\mentipyanswerfile{}: sol\\_1.py)",
+        "(\\mentipyanswerfile{}: notes.txt)",
+        "Look (\\mentipyanswerimage{}: my plot) here",
+        "(\\mentipyanswerimage{}: pic\\_2.png)",
+    ]
+    assert "print" not in rendered and "secret" not in rendered
+    assert "x.test" not in rendered
+    assert "\\providecommand{\\mentipyanswerfile}{file}%" in rendered
+@
+
+\subsection{Pictures}
+\label{sec:results-pictures}
+
+A word cloud and a pin image are pictures on the results page, and the
+notes should show the pictures the room saw.  \LaTeX{} cannot take the
+page's inline SVG, so the renderer draws a PNG file for each, which the
+LaTeX includes, and the renderer stops being pure: it needs a directory
+to write into and the path by which the document will find the file.
+
+The two are separate keywords for the reason the QR codes have two
+paths (\cref{sec:public-helper-api}): files resolve, LaTeX paths do not.
+The file goes to [[resolve_path(picture_dir / name)]], which is the
+deck's directory under a base directory (\cref{sec:base-directory}),
+while the LaTeX names [[picture_path / name]] as the author wrote it,
+so that a deck bound into a book finds it through the [[import]]
+package's search path as it finds its QR codes.  [[picture_path]] is
+[[picture_dir]] unless the caller says otherwise, which an export does
+when the LaTeX is read from another directory than the one it is run
+from.  The helpers and [[poll_results]] use the QR directory, which a
+build writes into anyway, and the names sit beside the QR code's:
+[[Q-<prefix>-cloud.png]] and [[Q-<prefix>-heat.png]], so the files of
+one question sort together.  A code pin text writes a listing there
+too, [[Q-<prefix>-code.tex]], and the style it inputs
+(\cref{sec:results-pin-code}), which is why the class writes text as
+well as pictures.
+The directory is made if it is missing, since [[poll_results]] may be
+the first to write into it.
+
+A file is written through [[write_whole]], like the QR codes: a reader
+never sees half a file, and a rebuild with the same answers leaves the
+very same file, date and all, so a deck's [[make]] has nothing new to
+react to.  That needs the same bytes for the same answers, which both
+pictures have: the cloud's layout has a fixed seed, and Pillow writes no
+date into a PNG.  The listings are text made from the answers alone.
+
+A call without [[picture_dir]] writes nothing.  The cloud then falls
+back to its typeset form and the image to its count of pins, which keeps
+[[results_latex]] a pure function for a caller that only wants the text.
+A pin text then gets its typewriter reprint (\cref{sec:results-pin-text}).
+
+The pin image's bytes are an argument too, rather than the store they
+live in: the renderer works on the dictionary of results and nothing
+else, and a caller that has the store reads the bytes with
+[[Store.load_image]], which [[_stored_image]] does for the helpers.
+
+<<functions>>=
+@dataclass(frozen=True)
+class _Pictures:
+    prefix: str
+    directory: Path | None = None
+    include_path: Path | None = None
+    image: bytes | None = None
+
+    @classmethod
+    def chosen(
+        cls,
+        prefix: str,
+        directory: str | Path | None,
+        include_path: str | Path | None,
+        image: bytes | None,
+    ) -> _Pictures:
+        if directory is None:
+            return cls(prefix, image=image)
+        if include_path is None:
+            include_path = directory
+        return cls(prefix, Path(directory), Path(include_path), image)
+
+    def write(self, kind: str, picture: Image.Image) -> str:
+        return self._written(
+            f"Q-{self.prefix}-{kind}.png",
+            lambda path: picture.save(path, format="PNG"),
+        )
+
+    def write_text(self, name: str, text: str) -> str:
+        return self._written(
+            name, lambda path: path.write_text(text, encoding="utf-8")
+        )
+
+    def _written(self, name: str, write: Callable[[Path], object]) -> str:
+        target = resolve_path(self.directory / name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_whole(target, write)
+        return (self.include_path / name).as_posix()
+
+
+def _stored_image(
+    store: Store, results: Mapping[str, Any] | None
+) -> bytes | None:
+    if results is None:
+        return None
+    digest = results["question"].get("image_sha256")
+    return store.load_image(digest) if digest else None
+@
+
+The cloud comes from the optional [[wordcloud]] package, as on the
+results page, and a missing package is normal: the notes then show the
+typeset cloud.  The heat map is drawn with Pillow, which is a dependency
+of Mentipy for that reason, so the map over an image is in every
+lecturer's notes and not only in those of a lecturer who happened to
+install the cloud's package.  Either can still fail on the data, the
+cloud's layout on a whole answer that will not fit and Pillow on bytes
+it cannot read, and that must not stop a lecturer's build.  So both
+catch any exception from the drawing, as the results page does for the
+cloud, and log a warning.  The warning names the type of the exception
+but not its message, because PythonTeX takes a line on stderr that holds
+\enquote{Error:} for an error of the session (\cref{sec:a-repeat-warns}),
+and a message after a type ends in [[Error]] would supply the colon.
+
+<<imports>>=
+import importlib
+<<functions>>=
+def _optional_module(name: str) -> Any:
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
+
+def _warn_of_a_picture(what: str, prefix: str, error: Exception):
+    LOGGER.warning(
+        "Mentipy: could not draw the %s of question %s (%s);"
+        " the notes go without it",
+        what, prefix, type(error).__name__,
+    )
+@
+
+The LaTeX for a picture is the last thing to guard.  Beamer loads
+[[graphicx]] and [[xcolor]], [[beamerarticle]] loads [[xcolor]] but not
+[[graphicx]], and a plain [[article]] loads neither, as the files that a
+build of each records show.  A picture in notes without [[graphicx]]
+would be an undefined control sequence, so each picture is set inside
+[[\ifdefined\includegraphics]] with its text form after the [[\else]]:
+the renderer still asks for no package, and a deck that loads
+[[graphicx]] gets the picture.  [[\ifdefined]] is e-\TeX's, which every
+\LaTeX{} engine has.  The skipped branch must only be balanced, which
+escaped text always is, as respondents' backslashes are spelled out.
+The picture is as wide as the line but no taller than most of a page,
+since a tall photograph at the line's width would not fit on one.
+
+<<constants>>=
+NOTES_PICTURE_SIZE = r"width=\linewidth,height=0.6\textheight,keepaspectratio"
+<<functions>>=
+def _guarded(macro: str, rendered: str, fallback: str) -> str:
+    return f"\\ifdefined\\{macro}\n{rendered}\\else\n{fallback}\\fi\n"
+
+
+def _included_picture(path: str) -> str:
+    return (
+        f"\\par\\noindent\\includegraphics[{NOTES_PICTURE_SIZE}]{{{path}}}"
+        "\\par\n"
+    )
+@
+
+A pure call writes nothing; a call with a directory writes the file
+there and names it by the other path in the LaTeX, and a second call
+with the same answers leaves the file as it was.  The pin image is the
+picture these tests use, since it needs no optional package.
+
+<<test functions>>=
+def _plain_png(width, height, colour="white"):
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height), colour).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _pinned_image(tmp_path, *values, width=200, height=100):
+    data = _plain_png(width, height)
+    question = PinImageQuestion.from_image_bytes("Where?", data)
+    return _answered(tmp_path, question, *values), data
+
+
+def test_a_pure_call_writes_no_picture(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    results, data = _pinned_image(tmp_path / "s", [{"x": 0.5, "y": 0.5}])
+
+    rendered = results_latex(results, image=data)
+
+    assert "includegraphics" not in rendered
+    assert "mentipypinsplaced" in rendered
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["s"]
+
+
+def test_a_picture_is_written_once_and_named_as_the_author_wrote_it(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    results, data = _pinned_image(tmp_path / "s", [{"x": 0.5, "y": 0.5}])
+    prefix = results["url_prefix"]
+    target = tmp_path / "out" / "pics" / f"Q-{prefix}-heat.png"
+
+    rendered = results_latex(
+        results, picture_dir="out/pics", picture_path="pics", image=data
+    )
+    first = target.stat()
+    again = results_latex(
+        results, picture_dir="out/pics", picture_path="pics", image=data
+    )
+
+    assert rendered == again
+    assert (
+        "\\ifdefined\\includegraphics\n\\par\\noindent\\includegraphics"
+        f"[{NOTES_PICTURE_SIZE}]{{pics/Q-{prefix}-heat.png}}\\par\n"
+        "\\else\n\\fi\n"
+    ) in rendered
+    assert (target.stat().st_ino, target.stat().st_mtime_ns) == (
+        first.st_ino, first.st_mtime_ns
+    )
+    assert Image.open(target).format == "PNG"
+@
+
+\subsection{Word clouds and pins}
+
+A word cloud is summarised by how many words were counted and how many
+of them differ; a pin question by how many pins the class placed, which
+differs from the number of respondents when a question takes several.
+Then each draws its answers, as the following subsections explain.
+With [[answers=True]] a pin question also lists the comments on its
+pins, which are respondents' words like open answers and plain text on
+the results page too, so they are made typesettable
+(\cref{sec:respondent-text}) and escaped as text.
+
+<<functions>>=
+def _word_cloud_results_latex(
+    question: WordCloudQuestion,
+    results: Mapping[str, Any],
+    labels: _LabelMacros,
+    *,
+    answers: bool,
+    pictures: _Pictures,
+) -> str:
+    words = labels("notes.words", results["total_tokens"])
+    distinct = labels("notes.distinct", results["unique_words"])
+    rendered = f"\\noindent {words} {distinct}\\par\n"
+    pairs = [(str(word), int(count)) for word, count in results["frequencies"]]
+    phrases = question.effective_separators() is not None
+    if pairs and (answers or not phrases):
+        rendered += _word_cloud_latex(question, pairs, pictures)
+    return rendered
+
+
+def _pin_results_latex(
+    question: PinQuestion,
+    results: Mapping[str, Any],
+    labels: _LabelMacros,
+    *,
+    answers: bool,
+    pictures: _Pictures,
+) -> str:
+    rendered = (
+        f"\\noindent {labels('notes.pins', results['pin_count'])}\\par\n"
+    )
+    if results["pins"]:
+        rendered += _pin_heat_latex(question, results["pins"], pictures)
+    comments = [
+        _render_plain(_typesettable(pin["comment"]))
+        for pin in results["pins"]
+        if pin.get("comment")
+    ]
+    if answers and comments:
+        rendered += f"\\noindent {labels('notes.comments')}\\par\n"
+        rendered += _itemize(comments)
+    return rendered
+
+
+def _pin_heat_latex(
+    question: PinQuestion,
+    pins: list[Mapping[str, Any]],
+    pictures: _Pictures,
+) -> str:
+    if isinstance(question, PinTextQuestion):
+        return _pin_text_heat_latex(question, pins, pictures)
+    return _pin_image_heat_latex(pins, pictures)
+<<results body of each kind>>=
+if isinstance(question, WordCloudQuestion):
+    return _word_cloud_results_latex(
+        question, results, labels, answers=answers, pictures=pictures
+    )
+if isinstance(question, PinQuestion):
+    return _pin_results_latex(
+        question, results, labels, answers=answers, pictures=pictures
+    )
+@
+
+<<test functions>>=
+def test_word_cloud_and_pin_results_summarise_and_list_comments(tmp_path):
+    cloud = _answered(
+        tmp_path / "cloud", WordCloudQuestion("Words?"), "apple pear", "pear"
+    )
+    pins = _answered(
+        tmp_path / "pins",
+        PinTextQuestion("Where?", "x = 1", max_pins=2, allow_comment=True),
+        [{"x": 0.1, "y": 0.1, "comment": "100% {here}"},
+         {"x": 0.2, "y": 0.2}],
+        [{"x": 0.3, "y": 0.3, "comment": "[there"}],
+    )
+
+    assert (
+        "\\noindent {\\def\\mentipynumber{3}\\mentipywordscounted{}} "
+        "{\\def\\mentipynumber{2}\\mentipydifferentwords{}}\\par"
+    ) in results_latex(cloud)
+    summary = results_latex(pins)
+    assert "{\\def\\mentipynumber{3}\\mentipypinsplaced{}}" in summary
+    assert "here" not in summary and "mentipypincomments" not in summary
+    listed = results_latex(pins, answers=True)
+    assert "\\item 100\\% \\{here\\}\n\\item {}[there\n" in listed
+@
+
+\subsection{The word cloud}
+\label{sec:results-word-cloud}
+
+The cloud is drawn the way the author chose for the results page, its
+[[render]], so that the notes show the room's picture.  The words are
+the respondents', so for a cloud of whole answers, where each
+\enquote{word} is an answer, they are the respondents' own words and
+follow [[answers]] like an open answer's text (\cref{sec:results-latex}).
+So do the items of a cloud split at the author's own separators: split
+at commas, \enquote{John Smith is lazy, ok} gives the phrase as the
+student wrote it.  Only a cloud split into single words at the default
+separators is a count of words, which is a summary, and is drawn by
+default.
+
+<<functions>>=
+def _word_cloud_latex(
+    question: WordCloudQuestion,
+    pairs: list[tuple[str, int]],
+    pictures: _Pictures,
+) -> str:
+    if question.render == "table":
+        return _word_cloud_table(pairs)
+    flow = _word_cloud_flow(pairs)
+    if question.render == "svg":
+        path = _word_cloud_picture(pairs, pictures)
+        if path is not None:
+            return _guarded("includegraphics", _included_picture(path), flow)
+    return flow
+@
+
+For [[render="svg"]] the page lets the optional [[wordcloud]] package
+pack the cloud when it is installed, and the notes ask it for the same
+cloud: the parameters are the shared [[WORDCLOUD_LAYOUT]]
+(\cref{sec:wordcloud-drawing}), so the words sit where they sat on the
+projector.  Only the background differs, white instead of transparent,
+since a PNG on paper has no page colour to show through.  The package
+draws the picture itself ([[to_image]]) with the font it bundles, so it
+needs no font from the system and an emoji there costs a missing glyph,
+never a failed build; the words go in as the respondents wrote them.
+
+<<functions>>=
+def _word_cloud_picture(
+    pairs: list[tuple[str, int]], pictures: _Pictures
+) -> str | None:
+    if pictures.directory is None:
+        return None
+    module = _optional_module("wordcloud")
+    if module is None:
+        return None
+    try:
+        cloud = module.WordCloud(
+            **WORDCLOUD_LAYOUT, background_color="white", mode="RGB"
+        )
+        picture = cloud.generate_from_frequencies(dict(pairs)).to_image()
+    except Exception as error:  # noqa: BLE001 -- any failure falls back
+        _warn_of_a_picture("word cloud", pictures.prefix, error)
+        return None
+    return pictures.write("cloud", picture)
+@
+
+Without the package, without a directory, and for [[render="scaled"]],
+the cloud is typeset: each word scaled by the size the page would give
+it ([[wordcloud_font_scale]], with the page's range of sizes), centred,
+the most frequent first, and a [[\quad]] between words where a line may
+break, so the words flow over as many lines as they need.  [[\scalebox]]
+is [[graphicx]]'s, so it is guarded like a picture, and the words are
+plain without it.  A scaled word is a box that cannot break, so a long
+whole answer scaled up can run past the margin; that costs an overfull
+line, not the build.  A scaled word is also taller than a line, and in
+the first build a large word touched the line above it.  Within the
+cloud a gap below [[1ex]] is therefore raised to [[1ex]]
+([[\lineskiplimit]] and [[\lineskip]]).
+
+<<constants>>=
+NOTES_CLOUD_SCALES = {"min_size": 0.9, "max_size": 2.6}
+<<functions>>=
+def _word_cloud_flow(pairs: list[tuple[str, int]]) -> str:
+    words = [_escape_latex(_typesettable(word)) for word, _ in pairs]
+    scales = wordcloud_font_scale(
+        [count for _, count in pairs], **NOTES_CLOUD_SCALES
+    )
+    scaled = [
+        f"\\scalebox{{{scale:.2f}}}{{{word}}}"
+        for word, scale in zip(words, scales)
+    ]
+    return _guarded("scalebox", _centred_flow(scaled), _centred_flow(words))
+
+
+def _centred_flow(words: list[str]) -> str:
+    return (
+        f"{{\\centering{NOTES_FLOW_LINE_GAP}\n"
+        + "\\quad\n".join(words)
+        + "\\par}\n"
+    )
+<<constants>>=
+NOTES_FLOW_LINE_GAP = r"\lineskiplimit=1ex\lineskip=1ex\relax"
+@
+
+[[render="table"]] is the table of the page: a row per word with its
+count and its share of the words counted, and the bar of a
+multiple-choice table (\cref{sec:results-latex}), so the two read alike.
+
+<<functions>>=
+def _word_cloud_table(pairs: list[tuple[str, int]]) -> str:
+    total = sum(count for _, count in pairs)
+    return _results_table(
+        NOTES_BAR_COLUMNS,
+        [
+            [
+                f"\\raggedright {_escape_latex(_typesettable(word))}",
+                _bar(count / total),
+                _count_and_share(count, count / total * 100),
+            ]
+            for word, count in pairs
+        ],
+    )
+@
+
+The typeset cloud scales the most frequent word to the top of the range
+and the rarest to the bottom, escaping what \LaTeX{} reserves; a comma
+as the only separator keeps those characters inside the words, and
+makes the items phrases, which are drawn when the answers are asked for.
+
+<<test functions>>=
+def _cloud(tmp_path, *values, **options):
+    question = WordCloudQuestion("Words?", **options)
+    return _answered(tmp_path, question, *values)
+
+
+def test_a_scaled_cloud_is_typeset_in_proportion(tmp_path):
+    results = _cloud(
+        tmp_path, "x_y,50%off", "x_y,x{y}z", render="scaled", separators=","
+    )
+
+    rendered = results_latex(
+        results, answers=True, picture_dir=tmp_path / "pics"
+    )
+
+    assert (
+        f"\\ifdefined\\scalebox\n{{\\centering{NOTES_FLOW_LINE_GAP}\n"
+        "\\scalebox{2.60}{x\\_y}\\quad\n"
+        "\\scalebox{0.90}{50\\%off}\\quad\n"
+        "\\scalebox{0.90}{x\\{y\\}z}\\par}\n"
+        f"\\else\n{{\\centering{NOTES_FLOW_LINE_GAP}\n"
+        "x\\_y\\quad\n50\\%off\\quad\nx\\{y\\}z\\par}\n"
+        "\\fi\n"
+    ) in rendered
+    assert not (tmp_path / "pics").exists()
+
+
+def test_a_table_cloud_has_a_row_per_word(tmp_path):
+    results = _cloud(tmp_path, "apple pear", "pear", render="table")
+
+    rendered = results_latex(results)
+
+    assert (
+        "\\raggedright pear & \\rule{0.200\\linewidth}{1ex}"
+        " & 2 (67\\,\\%)\\tabularnewline" in rendered
+    )
+    assert "\\raggedright apple & " in rendered
+    assert "scalebox" not in rendered
+@
+
+With the package, the default cloud is a picture, the same bytes for
+the same answers, white where no word is, and the typeset cloud is
+what a document without [[graphicx]] gets instead.
+
+<<test functions>>=
+def test_a_svg_cloud_is_the_packages_picture(tmp_path, monkeypatch):
+    pytest.importorskip("wordcloud")
+    monkeypatch.chdir(tmp_path)
+    results = _cloud(tmp_path / "s", "apple pear", "pear plum")
+    prefix = results["url_prefix"]
+
+    rendered = results_latex(results, picture_dir="pics")
+    first = (tmp_path / "pics" / f"Q-{prefix}-cloud.png").read_bytes()
+    results_latex(results, picture_dir="pics")
+
+    picture = Image.open(io.BytesIO(first))
+    assert (picture.format, picture.mode, picture.size) == (
+        "PNG", "RGB", (720, 480)
+    )
+    assert picture.getpixel((0, 0)) == (255, 255, 255)
+    assert (tmp_path / "pics" / f"Q-{prefix}-cloud.png").read_bytes() == first
+    assert rendered.index(f"{{pics/Q-{prefix}-cloud.png}}") < rendered.index(
+        "\\else\n\\ifdefined\\scalebox"
+    )
+@
+
+Without the package, or when it fails, the cloud is typeset and no file
+is written; a failure is a warning that names the question.  Both are
+injected: [[None]] in [[sys.modules]] is how Python marks a module that
+cannot be imported, and a stand-in module that raises is the one way to
+make the real package fail on demand.
+
+<<test functions>>=
+class _FailingWordCloud:
+    def __init__(self, **_options):
+        pass
+
+    def generate_from_frequencies(self, _frequencies):
+        raise ValueError("Error: no room")
+
+
+def test_a_svg_cloud_is_typeset_without_the_package_or_on_failure(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.chdir(tmp_path)
+    results = _cloud(tmp_path / "s", "apple pear", "pear")
+    monkeypatch.setitem(sys.modules, "wordcloud", None)
+
+    missing = results_latex(results, picture_dir="pics")
+    monkeypatch.setitem(
+        sys.modules,
+        "wordcloud",
+        type(sys)("wordcloud"),
+    )
+    sys.modules["wordcloud"].WordCloud = _FailingWordCloud
+    with caplog.at_level(logging.WARNING, logger="mentipy.latex"):
+        failed = results_latex(results, picture_dir="pics")
+
+    assert missing == failed
+    assert "\\scalebox{2.60}{pear}" in failed
+    assert "includegraphics" not in failed
+    assert not (tmp_path / "pics").exists()
+    [warning] = caplog.messages
+    assert results["url_prefix"] in warning and "(ValueError)" in warning
+    assert "Error:" not in warning
+@
+
+A cloud of whole answers, and one split at the author's own
+separators, show their counts alone unless the answers are asked for,
+as an open question's list does; a cloud split into words at the
+default separators is drawn either way.
+
+<<test functions>>=
+def test_a_cloud_of_whole_answers_is_drawn_only_with_the_answers(tmp_path):
+    whole = _cloud(
+        tmp_path / "w", "my secret", render="scaled", split_words=False
+    )
+    phrases = _cloud(
+        tmp_path / "p", "my secret, ok", render="scaled", separators=","
+    )
+    split = _cloud(tmp_path / "s", "my secret", render="scaled")
+
+    assert "secret" not in results_latex(whole)
+    assert "\\scalebox{1.75}{my secret}" in results_latex(whole, answers=True)
+    assert "secret" not in results_latex(phrases)
+    assert "{my secret}" in results_latex(phrases, answers=True)
+    assert "\\scalebox{1.75}{secret}" in results_latex(split)
+@
+
+\subsection{The heat map over a pin image}
+\label{sec:results-pin-image}
+
+A pin image's results are the image with the heat map over it, drawn by
+the recipe of the results page (\cref{sec:pin-image-heat}), so that the
+notes show the map the room saw.  [[pin_heat_grid]] gives each cell of
+the [[heatmap_bins]] grid its intensity; a cell takes its colour from
+[[pin_heat_color]] and its opacity from [[pin_heat_opacity]], and a cell
+below the floor stays clear.  The grid is then stretched over the image
+cell by cell and blurred, as the page's SVG filter blurs it, with a
+standard deviation of [[PIN_HEATMAP_BLUR]] of a cell, counted along each
+axis since a cell is as wide as the image over the number of bins and
+as high as its height over it.  Pillow's [[GaussianBlur]] takes that
+standard deviation as its radius, and one for each direction.  The blur
+works on premultiplied colour (Pillow's [[RGBa]] mode): blurring plain
+RGBA mixes the black of the clear cells into the edges of each blob and
+darkens them, as a test below shows.
+
+The image goes onto white first, so that a transparent PNG reads as it
+does on a white page, then the heat goes over it, and the result is
+plain RGB.  A large photograph would make the notes heavy for nothing
+at the width of a line, so the image is first reduced to at most
+[[NOTES_PICTURE_MAX_SIDE]] pixels a side.  An animated GIF gives its
+first frame.  A photograph whose EXIF tag says how to turn it is turned
+first ([[ImageOps.exif_transpose]]), because the browser shows it turned
+and the respondents' pins are places on what they saw; drawn as stored,
+a phone's portrait photograph would lie on its side under a heat map
+that no longer matches it.
+
+<<constants>>=
+PIN_HEATMAP_BLUR = 0.5
+NOTES_PICTURE_MAX_SIDE = 1600
+<<functions>>=
+def _heat_map_picture(
+    data: bytes, pins: list[Mapping[str, Any]], bins: int
+) -> Image.Image:
+    with Image.open(io.BytesIO(data)) as opened:
+        target = ImageOps.exif_transpose(opened).convert("RGBA")
+    target.thumbnail((NOTES_PICTURE_MAX_SIDE, NOTES_PICTURE_MAX_SIDE))
+    width, height = target.size
+    overlay = _heat_overlay(pins, bins).resize(
+        (width, height), Image.Resampling.NEAREST
+    )
+    heat = _blurred(
+        overlay,
+        ImageFilter.GaussianBlur(
+            (PIN_HEATMAP_BLUR * width / bins, PIN_HEATMAP_BLUR * height / bins)
+        ),
+    )
+    page = Image.new("RGBA", (width, height), "white")
+    page.alpha_composite(target)
+    page.alpha_composite(heat)
+    return page.convert("RGB")
+
+
+def _heat_overlay(pins: list[Mapping[str, Any]], bins: int) -> Image.Image:
+    overlay = Image.new("RGBA", (bins, bins), (0, 0, 0, 0))
+    for row, columns in enumerate(pin_heat_grid(pins, bins)):
+        for column, intensity in enumerate(columns):
+            if intensity >= PIN_HEATMAP_FLOOR:
+                overlay.putpixel((column, row), _heat_rgba(intensity))
+    return overlay
+
+
+def _heat_rgba(intensity: float) -> tuple[int, int, int, int]:
+    colour = pin_heat_color(intensity)
+    red, green, blue = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+    return red, green, blue, round(255 * pin_heat_opacity(intensity))
+
+
+def _blurred(overlay: Image.Image, blur: ImageFilter.Filter) -> Image.Image:
+    return overlay.convert("RGBa").filter(blur).convert("RGBA")
+<<imports>>=
+import io
+
+from PIL import Image, ImageFilter, ImageOps
+@
+
+The picture needs the directory and the image's bytes; without either
+the notes keep the count of pins.  The number of bins is
+the [[heatmap_bins]] setting, which the page reads too, so a lecturer
+who chose a coarser map for the room gets the same map in the notes.
+Bytes that Pillow cannot read, which the store's sniffing of the format
+should exclude, are a warning and no picture.
+
+<<functions>>=
+def _pin_image_heat_latex(
+    pins: list[Mapping[str, Any]], pictures: _Pictures
+) -> str:
+    if pictures.directory is None or pictures.image is None:
+        return ""
+    bins = int(get_setting(HEATMAP_BINS_CONFIG, DEFAULT_HEATMAP_BINS))
+    try:
+        picture = _heat_map_picture(pictures.image, pins, bins)
+    except Exception as error:  # noqa: BLE001 -- any failure falls back
+        _warn_of_a_picture("heat map", pictures.prefix, error)
+        return ""
+    path = pictures.write("heat", picture)
+    return _guarded("includegraphics", _included_picture(path), "")
+@
+
+The test reads the picture back.  On a plain white image the pixel
+nearest the hot end of the ramp, its red at the highest opacity on
+white, must be at the pin,
+within the cell it fell in, while a corner far from it stays white; the
+picture is the image's size and the same bytes every time.
+
+<<test functions>>=
+HOTTEST_RGB_ON_WHITE = (225, 83, 97)
+
+
+def _hottest_pixel(picture):
+    width, height = picture.size
+    return min(
+        ((x, y) for x in range(width) for y in range(height)),
+        key=lambda point: sum(
+            (channel - hot) ** 2
+            for channel, hot in zip(
+                picture.getpixel(point), HOTTEST_RGB_ON_WHITE
+            )
+        ),
+    )
+
+
+def test_the_heat_map_is_hottest_at_the_pin(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MENTIPY_CONFIG", str(tmp_path / "config.json"))
+    results, data = _pinned_image(
+        tmp_path / "s", [{"x": 0.25, "y": 0.5}], [{"x": 0.25, "y": 0.5}],
+        [{"x": 0.9, "y": 0.1}],
+    )
+    path = tmp_path / "pics" / f"Q-{results['url_prefix']}-heat.png"
+
+    results_latex(results, picture_dir="pics", image=data)
+    first = path.read_bytes()
+    results_latex(results, picture_dir="pics", image=data)
+
+    picture = Image.open(io.BytesIO(first))
+    assert (picture.mode, picture.size) == ("RGB", (200, 100))
+    x, y = _hottest_pixel(picture)
+    cell = 200 / DEFAULT_HEATMAP_BINS, 100 / DEFAULT_HEATMAP_BINS
+    assert abs(x - 50) <= cell[0] and abs(y - 50) <= cell[1]
+    assert picture.getpixel((199, 99)) == (255, 255, 255)
+    assert picture.getpixel((180, 10)) != (255, 255, 255)
+    assert path.read_bytes() == first
+@
+
+Two steps of the recipe are invisible in that picture and checked on
+their own.  The overlay leaves a cell below the floor clear and gives
+the hottest cell the ramp's red at the highest opacity.  And the blur
+keeps a colour's hue as it fades: a red cell blurred over clear ones is
+fainter red at its edge, not darker, which blurring without
+premultiplication would make it.  Rounding at a low opacity moves the
+channels by a few steps; without premultiplication they would fall to
+about the opacity, far below.
+
+<<test functions>>=
+def test_the_overlay_leaves_cells_below_the_floor_clear():
+    pins = [{"x": 0.5, "y": 0.5}]
+    grid = pin_heat_grid(pins, 8)
+    faint = next(
+        (column, row)
+        for row, columns in enumerate(grid)
+        for column, intensity in enumerate(columns)
+        if 0 < intensity < PIN_HEATMAP_FLOOR
+    )
+
+    overlay = latex_module._heat_overlay(pins, 8)
+
+    assert overlay.getpixel(faint) == (0, 0, 0, 0)
+    assert overlay.getpixel((4, 4)) == (220, 53, 69, 217)
+
+
+def test_the_blur_fades_a_colour_without_darkening_it():
+    overlay = Image.new("RGBA", (21, 1), (0, 0, 0, 0))
+    overlay.putpixel((10, 0), (220, 53, 69, 255))
+
+    blurred = latex_module._blurred(overlay, ImageFilter.GaussianBlur(2))
+
+    red, green, blue, alpha = blurred.getpixel((13, 0))
+    assert 0 < alpha < 255
+    assert (red, green, blue) == pytest.approx((220, 53, 69), abs=10)
+@
+
+A phone stores a photograph as the sensor saw it and an EXIF tag saying
+how to turn it; the browser turns it, so a respondent's pin is a place
+on the turned picture.  This photograph is stored lying on its side,
+200 by 100 pixels, with orientation 6 (a quarter turn clockwise), and
+shows standing, 100 by 200.  A pin a quarter of the way across and
+halfway down what the room saw must be hottest there in the notes too.
+
+<<test functions>>=
+def test_the_heat_map_turns_a_photograph_as_the_browser_does(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MENTIPY_CONFIG", str(tmp_path / "config.json"))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    buffer = io.BytesIO()
+    Image.new("RGB", (200, 100), "white").save(
+        buffer, format="JPEG", exif=exif
+    )
+    data = buffer.getvalue()
+    pin = {"x": 0.25, "y": 0.5}
+    results = _answered(
+        tmp_path / "s",
+        PinImageQuestion.from_image_bytes("Where?", data),
+        [pin], [pin],
+    )
+
+    results_latex(results, picture_dir="pics", image=data)
+
+    picture = Image.open(
+        tmp_path / "pics" / f"Q-{results['url_prefix']}-heat.png"
+    )
+    assert picture.size == (100, 200)
+    x, y = _hottest_pixel(picture)
+    cell = 100 / DEFAULT_HEATMAP_BINS, 200 / DEFAULT_HEATMAP_BINS
+    assert abs(x - 25) <= cell[0] and abs(y - 100) <= cell[1]
+@
+
+No answers give no file at all, and bytes Pillow cannot read give the
+count alone and a warning.
+
+<<test functions>>=
+def test_the_heat_map_falls_back_to_the_count(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.chdir(tmp_path)
+    results, data = _pinned_image(tmp_path / "s", [{"x": 0.5, "y": 0.5}])
+    unanswered, _ = _pinned_image(tmp_path / "u", width=20, height=10)
+
+    with caplog.at_level(logging.WARNING, logger="mentipy.latex"):
+        unreadable = results_latex(
+            results, picture_dir="pics", image=b"not an image"
+        )
+
+    assert results_latex(unanswered, picture_dir="pics", image=data) == ""
+    assert "includegraphics" not in unreadable
+    assert "mentipypinsplaced" in unreadable
+    assert not (tmp_path / "pics").exists()
+    [warning] = caplog.messages
+    assert "heat map" in warning and results["url_prefix"] in warning
+@
+
+\subsection{The heat in a pin text}
+\label{sec:results-pin-text}
+
+A pin text needs no picture: the notes reprint its content with each
+character on the colour of its heat, as [[mentipy view]] does in a
+terminal, and from the same grid, [[pin_text_heat]]
+(\cref{sec:pin-text-heat}).  The colour is the ramp's at the
+character's intensity, laid on white with the opacity the image map
+would give it, so a hot character is the same red as a hotspot on an
+image; a character below [[PIN_TEXT_HEAT_FLOOR]] stays plain.
+Neighbours of one colour share one box, which keeps the LaTeX short and
+leaves no seams between them.
+
+There are two reprints.  Code, a target whose [[language]] names a
+Pygments lexer, is set as the page shows it, in its syntax colours,
+with the heat under them (\cref{sec:results-pin-code}).  Everything
+else, and code where that listing cannot be made, is set in a plain
+typewriter font, which this section builds.  It is also the fallback
+inside the listing's own guard, so both reprints put each character in
+the column the grid gives it.
+
+Each line of the typewriter reprint is a box of its own, [[\mbox]],
+after [[\noindent]] and ended by [[\par]], so a line neither breaks nor
+stretches, and a character's place on the line is its column, as on
+the grid.  That needs every character to keep its width: the code
+escaping of the slide (\cref{sec:inline-code}) does that, with a control
+space for a space.  A plain space would not do, since \TeX{} reads a
+run of them as one, and an indentation would shrink to a single column.
+A control space is as wide as a character of the typewriter font, in a
+colour box or out of it, under OT1 and T1 alike, and so is [[~]]; we
+keep the control space of the slide.  A tab never gets here:
+[[pin_text_heat]] has expanded it to the browser's tab stops, so the
+notes count its columns as the page does.  The lines are padded to the
+grid's width, so a pin past the end of a short line has a space to
+colour.  [[\fboxsep]] is zero so that a box is as wide as its
+characters, and a [[\strut]] in each box and each line makes the boxes
+as tall as a line, so the colour of one line meets the next.  The
+content is the lecturer's, so it keeps the rule of the slide rather
+than the respondents' (\cref{sec:respondent-text}).  A long line runs
+past the margin rather than breaking, which would move the columns.
+
+[[\colorbox]] with the [[rgb]] model is in both [[color]] and
+[[xcolor]], and Beamer and [[beamerarticle]] load [[xcolor]]; without
+either the content is printed plain, under the same guard as a picture.
+
+<<imports>>=
+import itertools
+<<functions>>=
+def _pin_text_heat_latex(
+    question: PinTextQuestion,
+    pins: list[Mapping[str, Any]],
+    pictures: _Pictures,
+) -> str:
+    lines, heat = pin_text_heat(question.content, pins)
+    coloured = _code_lines(
+        [_heated_line(line, row) for line, row in zip(lines, heat)]
+    )
+    plain = _code_lines([_escape_latex_code(line) for line in lines])
+    listing = _code_listing(question.language, lines, heat, pictures)
+    if listing is not None:
+        coloured = _guarded("Verbatim", f"\\input{{{listing}}}\n", coloured)
+    return _guarded("colorbox", coloured, plain)
+
+
+def _heated_line(line: str, heat: list[float]) -> str:
+    pieces = []
+    for colour, run in itertools.groupby(
+        zip(line, heat), key=lambda cell: _heat_rgb(cell[1])
+    ):
+        text = _escape_latex_code("".join(char for char, _ in run))
+        if colour is None:
+            pieces.append(text)
+        else:
+            pieces.append(f"\\colorbox[rgb]{{{colour}}}{{\\strut {text}}}")
+    return "".join(pieces)
+
+
+def _heat_rgb(intensity: float) -> str | None:
+    if intensity < PIN_TEXT_HEAT_FLOOR:
+        return None
+    opacity = pin_heat_opacity(intensity)
+    colour = pin_heat_color(intensity)
+    return ",".join(
+        f"{opacity * int(colour[i:i + 2], 16) / 255 + 1 - opacity:.3f}"
+        for i in (1, 3, 5)
+    )
+
+
+def _code_lines(lines: list[str]) -> str:
+    body = "".join(
+        f"\\noindent\\mbox{{\\strut {line}}}\\par\n" for line in lines
+    )
+    return f"{{{NOTES_CODE_FONT}\\fboxsep=0pt\\parskip=0pt\\relax\n{body}}}\n"
+<<constants>>=
+NOTES_CODE_FONT = r"\ttfamily\small"
+@
+
+The pinned character gets the hottest colour, the ramp's red at the
+map's highest opacity on white, and its neighbours cooler ones; a pin
+past the end of a short line colours the padding there.
+
+<<test functions>>=
+HOTTEST_ON_WHITE = "0.883,0.327,0.380"
+
+
+def _pinned_text(tmp_path, content, *pins):
+    question = PinTextQuestion("Where?", content, max_pins=len(pins) or 1)
+    return _answered(tmp_path, question, list(pins))
+
+
+def test_the_pinned_character_is_the_hottest(tmp_path):
+    results = _pinned_text(tmp_path, "ab\ncdef", {"x": 0.3, "y": 0.75})
+
+    rendered = results_latex(results)
+
+    assert f"\\colorbox[rgb]{{{HOTTEST_ON_WHITE}}}{{\\strut d}}" in rendered
+    assert rendered.count(HOTTEST_ON_WHITE) == 1
+    assert "\\noindent\\mbox{\\strut \\colorbox[rgb]{" in rendered
+    assert "\\ifdefined\\colorbox\n{\\ttfamily\\small\\fboxsep=0pt" in rendered
+    assert (
+        "\\else\n{\\ttfamily\\small\\fboxsep=0pt\\parskip=0pt\\relax\n"
+        "\\noindent\\mbox{\\strut ab\\ \\ }\\par\n"
+        "\\noindent\\mbox{\\strut cdef}\\par\n}\n\\fi\n"
+    ) in rendered
+
+
+def test_a_pin_past_a_short_line_colours_its_padding(tmp_path):
+    results = _pinned_text(
+        tmp_path, "x = 1\nreturn total", {"x": 0.95, "y": 0.25}
+    )
+
+    first_line = next(
+        line for line in results_latex(results).splitlines()
+        if line.startswith("\\noindent\\mbox{\\strut x")
+    )
+
+    assert first_line.startswith("\\noindent\\mbox{\\strut x\\ =\\ 1")
+    assert first_line.endswith(
+        f"\\colorbox[rgb]{{{HOTTEST_ON_WHITE}}}{{\\strut \\ }}}}\\par"
+    )
+@
+
+Characters of one colour share a box: ten pins on ten characters leave
+the middle six equally hot, which is one box of six.  And every
+character \LaTeX{} reserves is escaped for code, keeping its column; a
+tab after nine characters reaches the stop at column 16, seven control
+spaces.  Every space, in a box or not, is a control space, so no two
+spaces of the content can fold into one.
+
+<<test functions>>=
+def test_neighbours_of_one_colour_share_a_box(tmp_path):
+    pins = [{"x": (i + 0.5) / 10, "y": 0.5} for i in range(10)]
+
+    rendered = results_latex(_pinned_text(tmp_path, "a" * 10, *pins))
+
+    assert (
+        f"\\colorbox[rgb]{{{HOTTEST_ON_WHITE}}}{{\\strut aaaaaa}}" in rendered
+    )
+
+
+def test_the_content_is_escaped_for_code(tmp_path):
+    content = "\\{%~#$^_}\t'-"
+    results = _pinned_text(tmp_path, content, {"x": 0.05, "y": 0.5})
+
+    rendered = results_latex(results)
+
+    plain = rendered.split("\\else\n", 1)[1]
+    assert (
+        "\\mbox{\\strut \\textbackslash{}\\{\\%\\textasciitilde{}\\#\\$"
+        "\\textasciicircum{}\\_\\}" + "\\ " * 7 + "\\textquotesingle{}-{}}"
+    ) in plain
+    assert "\t" not in rendered
+
+
+def test_every_space_of_the_content_keeps_its_width(tmp_path):
+    results = _pinned_text(
+        tmp_path, "a  b\n  c   d", {"x": 0.3, "y": 0.75}
+    )
+
+    rendered = results_latex(results)
+
+    plain = rendered.split("\\else\n", 1)[1]
+    assert "\\mbox{\\strut a\\ \\ b\\ \\ \\ }" in plain
+    assert "\\mbox{\\strut \\ \\ c\\ \\ \\ d}" in plain
+    assert "  " not in rendered
+    reprinted = [
+        re.sub(r"\\[a-zA-Z]+ |\\ ", "", line)
+        for line in rendered.splitlines()
+        if line.startswith("\\noindent\\mbox{")
+    ]
+    assert len(reprinted) == 4
+    assert all(" " not in line for line in reprinted)
+@
+
+\subsection{Code in its syntax colours}
+\label{sec:results-pin-code}
+
+The answer form shows a code target highlighted by Pygments
+(\cref{sec:pin-targets}), so the class pinned a coloured program, and
+the notes should show the same program.  Minted would typeset it from
+Pygments too, but we cannot ask a deck to run minted on our output, so
+we do what minted does from Python, where Pygments already is: the
+lexer named by the question's [[language]] reads the content, and
+Pygments' [[LatexFormatter]] writes each token as a command of its
+style, inside fancyvrb's [[Verbatim]] with [[commandchars]] set so that
+the commands are read.  Our tokens are written under the prefix
+[[mentipyPY]] rather than Pygments' default [[PY]], so they can never
+meet the definitions of a deck that uses minted.  The style is
+Pygments' default style; a deck's [[\setminted{style=...}]] is not
+followed.  A [[latex]] target is not code here: the page typesets it
+with pandoc (\cref{sec:pin-targets}), so its source in syntax colours
+would show the reader something the class never saw, and it gets the
+typewriter reprint, like prose.  So does a [[language]] Pygments has no
+lexer for.
+
+The heat goes under the syntax colours.  A token is split where the
+heat changes, and each run of characters of one heat colour is one
+[[\colorbox]] around the commands of its pieces of tokens, so a pinned
+character keeps its token's colour on the hottest background.  The
+lexer reads the very lines of the grid, padding included, joined by
+newlines, so the characters it returns are the grid's, column for
+column; should a lexer ever return other characters, the listing is not
+made and the typewriter reprint stands in.  [[Verbatim]] keeps every
+space, and tabs are already expanded, so the columns stay the grid's
+without the control spaces the typewriter reprint needs.
+
+Two details of [[Verbatim]] shape the colours.  It makes the comma an
+active character, to break ligatures in verbatim text, so a colour
+written as [[\colorbox[rgb]{0.883,0.327,0.380}]] inside it is no longer
+a colour; each heat colour is therefore defined by name before the
+listing, [[\definecolor{mentipyheat0}{rgb}{...}]], in the group that
+holds it.  The colours of the style are unaffected, since they are
+read in the style's definitions, outside the listing.  And
+[[\begin{Verbatim}]] reads the lines that follow it in the input, so it
+cannot stand in the argument of a macro, which has been read already.
+The [[auto]] layout puts the notes in the argument of
+[[\mode<article>]], and a [[Verbatim]] written there ends the build
+with \enquote{Paragraph ended before \texttt{\textbackslash
+FV@BeginScanning} was complete}.  So the listing is a file, written
+beside the pictures as [[Q-<prefix>-code.tex]], and the notes
+[[\input]] it, as a deck inputs the QR sidecars: [[\input]] reads the
+file when it runs, after the argument has been read.  This also makes
+the listing need a directory, so a pure call gets the typewriter
+reprint.
+
+The style's definitions, about a hundred lines, are a second file in
+the same directory, [[mentipy-pygments.tex]], which each listing inputs
+unless [[\mentipyPY]] is defined already, so a document reads them at
+most once.  Pygments writes them as local definitions, and a listing in
+the notes often sits in a frame, and any \LaTeX{} environment is a group, so
+they would be gone at the next frame; we make each top-level
+definition global ([[\gdef]], and [[\global]] before [[\@namedef]]).
+The definitions use [[@]] in their names and set it to a letter
+themselves, which works because the file is read when it is input, not
+as part of an argument.
+
+[[Verbatim]] comes from fancyvrb, and the colours need [[xcolor]] or
+[[color]].  A deck with a code pin text on a slide already uses minted,
+which loads [[fvextra]], and so fancyvrb, and [[xcolor]] unless
+[[color]] is loaded.  The listing is guarded by
+[[\ifdefined\Verbatim]] inside the colour guard, with the typewriter
+reprint as its fallback.  In the OT1 encoding, the default, the italic
+typewriter font has a pound sign where the dollar sign is, so a dollar
+in a comment, which the default style sets in italics, prints as
+\enquote{£}; a deck that loads T1 does not have this.
+
+<<imports>>=
+import pygments
+from pygments.formatters import LatexFormatter
+from pygments.lexers import get_lexer_by_name
+<<constants>>=
+NOTES_PYGMENTS_PREFIX = "mentipyPY"
+NOTES_PYGMENTS_STYLE = "mentipy-pygments.tex"
+<<functions>>=
+def _code_listing(
+    language: str | None,
+    lines: list[str],
+    heat: list[list[float]],
+    pictures: _Pictures,
+) -> str | None:
+    lexer = _notes_lexer(language)
+    if lexer is None or pictures.directory is None:
+        return None
+    cells = _token_cells(lexer, lines)
+    if cells is None:
+        return None
+    style = pictures.write_text(NOTES_PYGMENTS_STYLE, _pygments_style())
+    formatter = LatexFormatter(
+        commandprefix=NOTES_PYGMENTS_PREFIX, nowrap=True
+    )
+    colours: dict[str, str] = {}
+    body = "".join(
+        _listing_line(row, heat_row, formatter, colours) + "\n"
+        for row, heat_row in zip(cells, heat)
+    )
+    names = "".join(
+        f"\\definecolor{{{name}}}{{rgb}}{{{rgb}}}\n"
+        for rgb, name in colours.items()
+    )
+    return pictures.write_text(
+        f"Q-{pictures.prefix}-code.tex",
+        f"\\ifdefined\\{NOTES_PYGMENTS_PREFIX}\\else"
+        f"\\input{{{style}}}\\fi\n"
+        f"{{\\fboxsep=0pt\\relax\n{names}"
+        "\\begin{Verbatim}[commandchars=\\\\\\{\\},fontsize=\\small]\n"
+        f"{body}\\end{{Verbatim}}\n}}\n",
+    )
+@
+
+A lexer is looked up by name.  Pygments strips newlines at the ends of
+a text by default, which would move the lines of a listing that starts
+with an empty line up by one, but the lines come padded to the grid's
+width, so none is empty and there is nothing to strip.  Whatever else
+a lexer might change is caught by the comparison with the grid.
+
+<<functions>>=
+def _notes_lexer(language: str | None) -> Any:
+    if not language or language == "latex":
+        return None
+    try:
+        return get_lexer_by_name(language)
+    except ClassNotFound:
+        return None
+
+
+def _token_cells(
+    lexer: Any, lines: list[str]
+) -> list[list[tuple[str, Any]]] | None:
+    rows: list[list[tuple[str, Any]]] = [[]]
+    for token_type, value in lexer.get_tokens("\n".join(lines) + "\n"):
+        for char in value:
+            if char == "\n":
+                rows.append([])
+            else:
+                rows[-1].append((char, token_type))
+    rows = rows[: len(lines)]
+    if ["".join(char for char, _ in row) for row in rows] != lines:
+        return None
+    return rows
+@
+
+A line is grouped twice: by heat colour into boxes, and within a box by
+token type into the pieces Pygments formats, so that a box holds whole
+commands and a token that the heat cuts becomes two commands of one
+style.
+
+<<functions>>=
+def _listing_line(
+    row: list[tuple[str, Any]],
+    heat: list[float],
+    formatter: LatexFormatter,
+    colours: dict[str, str],
+) -> str:
+    pieces = []
+    for rgb, run in itertools.groupby(
+        zip(row, heat), key=lambda cell: _heat_rgb(cell[1])
+    ):
+        tokens = [
+            (token_type, "".join(char for (char, _), _ in chars))
+            for token_type, chars in itertools.groupby(
+                run, key=lambda cell: cell[0][1]
+            )
+        ]
+        text = pygments.format(tokens, formatter)
+        if rgb is None:
+            pieces.append(text)
+        else:
+            name = colours.setdefault(rgb, f"mentipyheat{len(colours)}")
+            pieces.append(f"\\colorbox{{{name}}}{{\\strut{{}}{text}}}")
+    return "".join(pieces)
+
+
+def _pygments_style() -> str:
+    style = LatexFormatter(
+        commandprefix=NOTES_PYGMENTS_PREFIX
+    ).get_style_defs()
+    style = re.sub(r"^\\def\\", r"\\gdef\\", style, flags=re.M)
+    return re.sub(
+        r"^\\@namedef\{", r"\\global\\@namedef{", style, flags=re.M
+    )
+@
+
+A code target is reprinted from a file beside the pictures.  The
+listing keeps each token's command and lays the heat under it, so the
+pinned [[t]] of [[return]] is a keyword on the hottest background, and
+the names further on keep their colour without heat.  The listing
+loads the style file once, by the path the author gave.
+
+<<test functions>>=
+def _code_pin(tmp_path, content, language, *pins):
+    question = PinTextQuestion(
+        "Where?", content, language=language, max_pins=len(pins) or 1
+    )
+    return _answered(tmp_path, question, list(pins))
+
+
+def test_a_pinned_token_keeps_its_syntax_colour_on_the_heat(tmp_path):
+    results = _code_pin(
+        tmp_path, "x = 1\nreturn total", "python",
+        {"x": 2.5 / 12, "y": 0.75},
+    )
+
+    rendered = results_latex(
+        results, picture_dir=tmp_path / "qr", picture_path=Path("qr")
+    )
+
+    name = f"Q-{results['url_prefix']}-code.tex"
+    assert f"\\ifdefined\\Verbatim\n\\input{{qr/{name}}}\n\\else\n" in rendered
+    listing = (tmp_path / "qr" / name).read_text(encoding="utf-8")
+    assert listing.startswith(
+        "\\ifdefined\\mentipyPY\\else"
+        "\\input{qr/mentipy-pygments.tex}\\fi\n"
+    )
+    hottest = re.search(
+        r"\\definecolor\{(\w+)\}\{rgb\}\{" + re.escape(HOTTEST_ON_WHITE),
+        listing,
+    )
+    assert hottest is not None
+    assert (
+        f"\\colorbox{{{hottest.group(1)}}}{{\\strut{{}}\\mentipyPY{{k}}{{t}}}}"
+        in listing
+    )
+    assert "\\mentipyPY{n}{total}" in listing
+    assert "\\begin{Verbatim}[commandchars=\\\\\\{\\}" in listing
+@
+
+The style is Pygments' own definitions under our prefix, made global so
+that a listing in a frame, which is a group, leaves them for the next.
+A listing keeps the empty lines at its ends, as padding, so the code
+stays on its line.  Text with no lexer to read it keeps the typewriter
+reprint and writes no file: prose, a [[latex]] target, a name Pygments
+does not know, and code in a pure call, which has no directory to write
+to.
+
+<<test functions>>=
+def test_the_style_of_the_listings_is_global(tmp_path):
+    results = _code_pin(tmp_path, "pass", "python", {"x": 0.5, "y": 0.5})
+
+    results_latex(results, picture_dir=tmp_path / "qr")
+
+    style = (tmp_path / "qr" / "mentipy-pygments.tex").read_text()
+    assert "\\gdef\\mentipyPY#1#2{" in style
+    assert "\\global\\@namedef{mentipyPY@tok@k}" in style
+    assert not any(
+        line.startswith(("\\def", "\\@namedef", "\\let"))
+        for line in style.splitlines()
+    )
+
+
+def test_a_listing_keeps_the_empty_lines_at_the_ends(tmp_path):
+    results = _code_pin(
+        tmp_path, "\nx = 1\n\n", "python", {"x": 0.5, "y": 0.5}
+    )
+
+    rendered = results_latex(results, picture_dir=tmp_path / "qr")
+
+    listing = tmp_path / "qr" / f"Q-{results['url_prefix']}-code.tex"
+    assert "\\input{" in rendered
+    body = listing.read_text().split("]\n", 1)[1]
+    lines = body.split("\\end{Verbatim}")[0].splitlines()
+    assert len(lines) == 3
+    assert "\\mentipyPY{n}{x}" in lines[1]
+
+
+@pytest.mark.parametrize(
+    "language, directory",
+    [(None, "qr"), ("latex", "qr"), ("no-such-lexer", "qr"),
+     ("python", None)],
+)
+def test_text_without_a_listing_keeps_the_typewriter(
+    tmp_path, language, directory
+):
+    results = _code_pin(tmp_path, "ab\ncdef", language, {"x": 0.3, "y": 0.75})
+
+    rendered = results_latex(
+        results, picture_dir=directory and tmp_path / directory
+    )
+
+    assert "Verbatim" not in rendered
+    assert f"\\colorbox[rgb]{{{HOTTEST_ON_WHITE}}}{{\\strut d}}" in rendered
+    assert not (tmp_path / "qr").exists()
+@
+
+The labels come from the catalogue of the caller's choosing, Swedish
+here, while the numbers keep their decimal point.
+
+<<test functions>>=
+def test_results_latex_takes_its_words_from_the_catalogue(tmp_path):
+    results = _answered(tmp_path, ScaleQuestion("Pace?"), 2, 3)
+
+    rendered = results_latex(results, catalogue=load_catalogue("sv"))
+
+    assert "{Så svarade klassen (\\mentipynumber{} svar):}" in rendered
+    assert "{\\def\\mentipynumber{2.5}\\mentipyresultsmean{}}" in rendered
+    assert "{Medelvärde \\mentipynumber{}}" in rendered
 @
 
 \section{QR target regeneration}
@@ -1979,7 +4181,12 @@ Swedish, until a compile chooses [[en]].
 Doing them in
 one place keeps the question wrappers honest: every question kind follows the
 same identity and artifact rules once it has been converted to a [[Question]]
-object.
+object.  It returns the LaTeX as a [[Poll]] (\cref{sec:poll}), and in the
+article layouts it can add the question's options or the class's answers to
+the notes (\cref{sec:notes-keywords}).  Whether the answers belong here
+depends on this being the question's first ask in the run, so it asks the
+store before it registers the question, which would otherwise be the
+earlier ask itself.
 
 Each QR artifact has two paths.  [[qr_path]] is the path as the author
 wrote it, and it is the one that reaches LaTeX: the [[\input]] of the
@@ -2002,8 +4209,20 @@ def question(
     show_url: bool | None = None,
     layout: str = DEFAULT_LAYOUT,
     locale: str | None = None,
-) -> str:
-    """Register ``prompt``, render its QR code, and return LaTeX."""
+    notes_results: bool | None = None,
+    notes_since: str | date | datetime | None = None,
+    notes_answers: bool | None = None,
+    notes_options: bool | None = None,
+) -> Poll:
+    """Register ``prompt``, render its QR code, and return its LaTeX.
+
+    The LaTeX is a `Poll`, a string that carries the question.  The
+    `notes_*` keywords add to the notes (the article layouts) only:
+    `notes_results` the class's answers, since `notes_since` and with
+    the respondents' own words if `notes_answers`, and `notes_options`
+    the options.  `None` leaves each to its setting; there is no
+    setting for `notes_since`.
+    """
 
     if layout not in VALID_LAYOUTS:
         raise ValueError(f"unknown layout: {layout!r}")
@@ -2021,8 +4240,10 @@ def question(
     chosen_env = _resolve_environment(environment)
     chosen_show_url = _resolve_show_url(show_url)
     chosen_catalogue = _slide_catalogue(locale)
+    chosen_since = None if notes_since is None else parse_since(notes_since)
 
     full_hash = question_hash(prompt)
+    first_ask = not active_store.registered_earlier_this_run(full_hash)
     prefix, first_repeat = active_store.register_noting_repeat(prompt)
     url = _join_url(chosen_base, prefix)
     qr_path = chosen_dir / f"Q-{prefix}.{chosen_format}"
@@ -2036,6 +4257,25 @@ def question(
     recorded_locale = _recorded_locale(locale)
     if recorded_locale is not None:
         active_store.remember_locale(full_hash, recorded_locale)
+    notes = _notes_addition(
+        active_store,
+        full_hash,
+        shown=(
+            layout != "slide"
+            and first_ask
+            and _resolve_flag(
+                notes_results, NOTES_RESULTS_CONFIG, DEFAULT_NOTES_RESULTS
+            )
+        ),
+        since=chosen_since,
+        answers=_resolve_flag(
+            notes_answers, NOTES_ANSWERS_CONFIG, DEFAULT_NOTES_ANSWERS
+        ),
+        options=_resolve_flag(
+            notes_options, NOTES_OPTIONS_CONFIG, DEFAULT_NOTES_OPTIONS
+        ),
+        picture_dir=chosen_dir,
+    )
     rendered = _render_question(
         prompt,
         qr_path,
@@ -2044,11 +4284,12 @@ def question(
         show_url=chosen_show_url,
         layout=layout,
         catalogue=chosen_catalogue,
+        notes=notes,
     )
     if first_repeat:
         _warn_of_a_repeat(prompt.text, prefix)
-        return _package_warning(prompt.text, prefix) + rendered
-    return rendered
+        rendered = _package_warning(prompt.text, prefix) + rendered
+    return Poll(rendered, prefix=prefix, full_hash=full_hash, question=prompt)
 @
 
 A deck that asks a question twice is told so during the build
@@ -2731,6 +4972,709 @@ def test_blank_lines_read_as_a_line_break_in_a_compiled_slide(
         assert any(line.startswith(second) for line in lines), second
 @
 
+\subsection{The returned poll}
+\label{sec:poll}
+
+The helpers return the LaTeX of the question, and a deck prints it:
+[[print(mc(...))]] in a PythonTeX block.  That LaTeX is all most decks
+need, but a deck that wants the answers later, after the discussion
+(\cref{sec:poll-results}), must name the question again, and the
+question is exactly what the helper just registered.  So the helpers
+return a [[Poll]]: the LaTeX, carrying the question, its full hash and
+its prefix.
+
+A [[Poll]] is a [[str]] subclass rather than an object with a [[latex]]
+attribute, because every deck written so far prints the result, writes
+it with [[write_snippet]] or compares it with a string, and all of that
+must keep working unchanged.  It is equal to the same LaTeX as before,
+prints as it, and is a [[str]] to [[isinstance]].  The attributes ride
+along only as long as the value is the helper's: any string operation,
+[[+]] or [[replace]] or a slice, returns a plain [[str]], since the
+result is new text that is no longer the question's LaTeX.  [[str]]
+subclasses cannot have non-empty slots, so the attributes live in the
+instance dictionary, behind read-only properties.  The warning that
+prefixes a repeated question's LaTeX (\cref{sec:a-repeat-warns}) stays
+part of the string, as it was.  A plain [[str]] can be copied and
+pickled, and a [[Poll]] must be too: [[copy]] and [[pickle]] rebuild a
+[[str]] subclass by calling it with the string alone, which the
+keyword-only attributes refuse, so [[__reduce__]] names
+[[_rebuilt_poll]], which takes them positionally.
+
+<<functions>>=
+class Poll(str):
+    """The LaTeX of a registered question, carrying the question.
+
+    A `Poll` is the string a helper returns, so it prints and compares
+    as the LaTeX.  `prefix`, `hash` and `question` name the registered
+    question, for `poll_results`.  String operations return a plain
+    `str` without them.
+    """
+
+    def __new__(cls, latex: str, *, prefix: str, full_hash: str,
+                question: Question):
+        poll = super().__new__(cls, latex)
+        poll._prefix = prefix
+        poll._hash = full_hash
+        poll._question = question
+        return poll
+
+    @property
+    def prefix(self) -> str:
+        """The question's URL prefix."""
+        return self._prefix
+
+    @property
+    def hash(self) -> str:
+        """The question's full canonical hash."""
+        return self._hash
+
+    @property
+    def question(self) -> Question:
+        """The question as registered."""
+        return self._question
+
+    def __reduce__(self):
+        return _rebuilt_poll, (
+            str(self), self._prefix, self._hash, self._question
+        )
+
+
+def _rebuilt_poll(
+    latex: str, prefix: str, full_hash: str, question: Question
+) -> Poll:
+    return Poll(latex, prefix=prefix, full_hash=full_hash, question=question)
+@
+
+The [[Poll]] is the same LaTeX as before, for a question asked once and
+for one asked again, with its warning; its attributes are the stored
+question's, and nothing outlives a string operation.
+
+<<test functions>>=
+def test_a_helper_returns_a_poll_with_the_same_latex(tmp_path, monkeypatch):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    notes = dict(layout="article", show_url=False, **common)
+    _start_registration_run(common["store"])
+
+    first = open_text("Why?", **notes)
+    open_text("Between?", **notes)
+    again = open_text("Why?", **notes)
+
+    assert isinstance(first, Poll) and isinstance(first, str)
+    assert first == "Why?"
+    assert again == latex_module._package_warning("Why?", first.prefix) + "Why?"
+    assert (again.prefix, again.hash) == (first.prefix, first.hash)
+    entry = common["store"].metadata(first.hash)
+    assert first.prefix == entry["url_prefix"]
+    assert first.question == OpenQuestion("Why?")
+    assert question_hash(first.question) == first.hash
+    assert type(first + "!") is str and type(first.strip()) is str
+    with pytest.raises(AttributeError):
+        first.prefix = "other"
+@
+
+A plain [[str]] could be copied and pickled, so a deck that caches its
+polls or copies a list of them must keep working: each way gives back a
+[[Poll]] with the same LaTeX and the same question.
+
+<<test functions>>=
+def test_a_poll_survives_copying_and_pickling(tmp_path, monkeypatch):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    poll = open_text("Why?", layout="article", show_url=False, **common)
+
+    copies = [copy.copy(poll), copy.deepcopy(poll)] + [
+        pickle.loads(pickle.dumps(poll, protocol))
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+    ]
+
+    for duplicate in copies:
+        assert type(duplicate) is Poll and duplicate == poll
+        assert (duplicate.prefix, duplicate.hash, duplicate.question) == (
+            poll.prefix, poll.hash, poll.question
+        )
+@
+
+\subsection{Results and options in the notes}
+\label{sec:notes-keywords}
+
+The article half of a deck shows the prompt alone (\cref{sec:article-layout}),
+so that the notes read as a text and not as a form.  Two things can be
+added after the prompt, each by a keyword on [[question]] and on every
+helper, with a configuration key behind it for a lecturer who wants it
+in every deck:
+\begin{description}
+\item[ [[notes_results]] ] the class's answers (\cref{sec:results-latex}),
+  with [[notes_since]] to keep only those recorded since a date, and
+  [[notes_answers]] to print the respondents' own words too;
+\item[ [[notes_options]] ] the options of a multiple-choice or ranking
+  question and the range of a scale, which a reader of the notes cannot
+  try out and which prose about \enquote{the four options} would point
+  at in vain.
+\end{description}
+A keyword wins over its configuration key, and [[None]] means that the
+key decides.  [[notes_since]] has no key: the configuration belongs to
+the lecturer, not to the deck, so a date kept there would cut the
+answers of every deck they build.  A deck passes it along with its other
+shared keywords, as it does [[locale]].
+
+These are rendering options and nothing else.  They are not fields of
+the [[Question]], they are not stored and they never reach the hash, so
+turning them on changes no prefix and no QR code, and reading the
+answers writes nothing.  The slide never changes either: the half of
+the snippet that a projector shows is byte for byte the same with every
+keyword on, so a deck can turn them on without a second look at its
+slides.  The results replace the list of options when both are on and
+there are answers, since the table names every option already.
+
+A question asked twice in a run (\cref{sec:a-repeat-warns}) gets its
+results only at the first ask.  The two asks share one pool of answers
+(issue \#94), so the same table would be printed twice, and at the
+second ask it would claim answers given before the first discussion.
+Whether this is the first ask is the store's to say, and it must be
+asked before this registration, which would otherwise count as the
+earlier one.  A question registered again right after itself, as a
+frame's overlays do, is one ask.
+
+What reaches the article renderer is a [[_NotesAddition]]
+(\cref{sec:article-layout}): the results to show, or [[None]] when
+there are none to show here, and the two switches.  The results are
+read only when they will be shown, at a first ask and outside the slide
+layout, so a deck that keeps them off reads no answer log, and so is a
+pin image's file.
+
+<<functions>>=
+def _resolve_flag(explicit: bool | None, key: str, default: bool) -> bool:
+    if explicit is not None:
+        return explicit
+    return bool(get_setting(key, default))
+
+
+def _notes_addition(
+    store: Store,
+    full_hash: str,
+    *,
+    shown: bool,
+    since: datetime | None,
+    answers: bool,
+    options: bool,
+    picture_dir: Path,
+) -> _NotesAddition:
+    results = None
+    if shown:
+        results = store.results(full_hash, since=since)
+        if not results["total"]:
+            results = None
+    return _NotesAddition(
+        results=results,
+        answers=answers,
+        options=options,
+        picture_dir=picture_dir,
+        image=_stored_image(store, results),
+    )
+<<imports>>=
+from datetime import date, datetime
+@
+
+The tests compare the two halves of the [[auto]] layout, the slide and
+the notes, and record real answers in the store between two runs of the
+deck, as a lecture between two builds would.
+
+<<test functions>>=
+def _halves(rendered):
+    presentation, article = rendered.split("\\mode<article>{%\n", 1)
+    return presentation, article
+
+
+def _asked_and_answered(common, helper, *args, answer):
+    poll = helper(*args, layout="auto", **common)
+    common["store"].record(poll.hash, answer)
+    _start_registration_run(common["store"])
+    return poll
+
+
+def test_the_notes_show_the_results_after_the_prompt(tmp_path, monkeypatch):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    plain = _asked_and_answered(common, mc, "Which?", ["A", "B"], answer=1)
+
+    rendered = mc(
+        "Which?", ["A", "B"], layout="auto", notes_results=True, **common
+    )
+
+    slide, notes = _halves(rendered)
+    assert slide == _halves(plain)[0]
+    assert notes.startswith("Which?\n\\par\\medskip\n\\providecommand")
+    assert "\\raggedright \\textbf{B} & " in notes
+    assert notes.index("mentipyclassanswered") < notes.index("URL:")
+    assert "mentipyclassanswered" not in _halves(plain)[1]
+
+
+def test_the_notes_draw_their_pictures_in_the_qr_directory(
+    tmp_path, monkeypatch
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    (tmp_path / "pin.png").write_bytes(_plain_png(40, 20))
+    poll = _asked_and_answered(
+        common, pin_image, "Where?", "pin.png", answer=[{"x": 0.5, "y": 0.5}]
+    )
+
+    rendered = pin_image(
+        "Where?", "pin.png", layout="auto", notes_results=True, **common
+    )
+
+    name = f"Q-{poll.prefix}-heat.png"
+    slide, notes = _halves(rendered)
+    included = f"[{NOTES_PICTURE_SIZE}]{{{QR_SUBPATH}/{name}}}"
+    assert f"\\includegraphics{included}" in notes
+    assert "heat.png" not in slide
+    assert Image.open(tmp_path / QR_SUBPATH / name).size == (40, 20)
+
+
+def test_the_results_come_from_the_setting_unless_the_keyword_says(
+    tmp_path, monkeypatch
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    _asked_and_answered(common, mc, "Which?", ["A", "B"], answer=1)
+    set_setting("notes_results", True)
+
+    configured = mc("Which?", ["A", "B"], layout="article", **common)
+    _start_registration_run(common["store"])
+    refused = mc(
+        "Which?", ["A", "B"], layout="article", notes_results=False, **common
+    )
+
+    assert "mentipyclassanswered" in configured
+    assert "mentipyclassanswered" not in refused
+
+
+def test_notes_since_keeps_the_answers_from_that_moment(
+    tmp_path, monkeypatch
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    _asked_and_answered(common, scale, "Pace?", answer=4)
+    shown = dict(layout="article", notes_results=True, **common)
+
+    later = scale("Pace?", notes_since="2999-01-01", **shown)
+    _start_registration_run(common["store"])
+    earlier = scale("Pace?", notes_since=date(2000, 1, 1), **shown)
+
+    assert "mentipyclassanswered" not in later
+    assert "mentipyclassansweredone" in earlier
+    with pytest.raises(ValueError, match="2026-12-01"):
+        scale("Pace?", notes_since="last week", **shown)
+
+
+def test_the_answers_themselves_take_a_keyword_or_the_setting(
+    tmp_path, monkeypatch
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    _asked_and_answered(common, open_text, "Why?", answer="Because 100%")
+    shown = dict(layout="article", notes_results=True, **common)
+
+    summary = open_text("Why?", **shown)
+    _start_registration_run(common["store"])
+    listed = open_text("Why?", notes_answers=True, **shown)
+    _start_registration_run(common["store"])
+    set_setting("notes_answers", True)
+    configured = open_text("Why?", **shown)
+
+    assert "Because" not in summary
+    assert "\\item Because 100\\%" in listed
+    assert "\\item Because 100\\%" in configured
+@
+
+A repeat gets the prompt alone, with the warning of a repeat, while the
+first ask has the table; a question registered twice in a row is one
+ask and has it both times.
+
+<<test functions>>=
+def test_a_question_asked_twice_shows_its_results_at_the_first_ask(
+    tmp_path, monkeypatch
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    _asked_and_answered(common, mc, "Poll?", ["A", "B"], answer=0)
+    shown = dict(layout="article", notes_results=True, **common)
+
+    asks = [
+        mc(text, ["A", "B"], **shown)
+        for text in ("Poll?", "Poll?", "Other?", "Poll?")
+    ]
+
+    assert ["mentipyclassanswered" in ask for ask in asks] == [
+        True, True, False, False,
+    ]
+    assert asks[3].startswith("\\PackageWarning{mentipy}")
+@
+
+The options come without any of the slide's instructions, escaped as
+the slide escapes them; a scale gives its range with its end labels,
+and the other kinds have nothing to add.  In an environment the options
+belong to the question, inside it.
+
+<<test functions>>=
+def test_the_notes_can_list_the_options(tmp_path, monkeypatch):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    notes = dict(layout="article", show_url=False, **common)
+    options = ["`x_1`", "50% <b>", "[1, 2", "a\n\nb"]
+    listed = (
+        "\\begin{itemize}\n\\item \\texttt{x\\_1}\n"
+        "\\item 50\\% \\textless{}b\\textgreater{}\n\\item {}[1, 2\n"
+        "\\item a\\\\{}b\n\\end{itemize}"
+    )
+
+    assert mc("Which?", options, **notes) == "Which?"
+    assert mc("Which?", options, notes_options=True, **notes) == (
+        "Which?\n\n" + listed
+    )
+    assert ranking("Order?", options, notes_options=True, **notes) == (
+        "Order?\n\n" + listed
+    )
+    assert mc(
+        "Framed?", options, notes_options=True, environment="exercise",
+        **notes,
+    ) == "\\begin{exercise}\nFramed?\n\n" + listed + "\n\\end{exercise}"
+    assert scale(
+        "Pace?", low_label="Too slow", high_label="[too] fast",
+        notes_options=True, **notes,
+    ) == "Pace?\n\n1 (Too slow) -- 5 ({}[too] fast)"
+    assert scale("Pace?", notes_options=True, **notes) == "Pace?\n\n1 -- 5"
+    assert open_text("Why?", notes_options=True, **notes) == "Why?"
+    set_setting("notes_options", True)
+    assert mc("Set?", options, **notes) == "Set?\n\n" + listed
+
+
+def test_the_results_replace_the_options(tmp_path, monkeypatch):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    shown = dict(layout="article", notes_options=True, **common)
+
+    unanswered = mc("Which?", ["A", "B"], notes_results=True, **shown)
+    common["store"].record(unanswered.hash, 0)
+    _start_registration_run(common["store"])
+    answered = mc("Which?", ["A", "B"], notes_results=True, **shown)
+
+    assert "\\begin{itemize}" in unanswered
+    assert "\\begin{itemize}" not in answered
+    assert "\\raggedright \\textbf{A} & " in answered
+@
+
+The article layout with a QR code already shows the options, the way the
+slide does, so it takes the results after its block and nothing else.
+
+<<test functions>>=
+def test_the_article_layout_with_a_qr_code_takes_the_results_after_it(
+    tmp_path, monkeypatch
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    _asked_and_answered(common, mc, "Which?", ["A", "B"], answer=1)
+
+    rendered = mc(
+        "Which?", ["A", "B"], layout="article+qr", notes_results=True,
+        notes_options=True, **common,
+    )
+
+    block, results = rendered.split("\\end{minipage}\n\\par\\medskip\n", 1)
+    assert "\\begin{itemize}" in block
+    assert results.startswith("\\par\\medskip\n\\providecommand")
+@
+
+Only a real build shows whether the results typeset where a deck puts
+them: inside a frame, in the argument of [[\mode<article>]], where a
+[[\par]] or a [[tabular]] could have stopped \LaTeX, and with the
+respondents' hardest answers in them.  The test builds one body twice,
+as a Beamer deck and as its [[beamerarticle]] notes, each frame
+[[\input]]ting a snippet as a deck that keeps PythonTeX out of its
+frames does (\cref{sec:poll}).  The notes must show each poll's lead line
+and counts, the options of an unanswered question and a Swedish lead line;
+the slides must show none of it, except the one frame that prints
+[[poll_results]] on a slide on purpose.  The pictures are in it too: a
+packed and a typeset word cloud, a heat map over an image and the heat
+in a pin text, with answers and comments holding what [[pdflatex]]
+cannot set (\cref{sec:respondent-text}).
+
+<<test functions>>=
+NOTES_DOCUMENT_CLASSES = {
+    "beamer": "\\documentclass{beamer}",
+    "beamerarticle": "\\documentclass{article}\n\\usepackage{beamerarticle}",
+}
+
+
+PIN_TEXT_CONTENT = "def f(x):\n\treturn x  # 100% {ok} ~$^_\\\n"
+
+
+def _notes_snippets(common):
+    store = common["store"]
+    Path("pin.png").write_bytes(_plain_png(120, 80, "lightgrey"))
+    auto = dict(layout="auto", **common)
+    asked = [
+        (lambda **kw: mc("Which `x_1`?", ["Alpha", "Beta 50%", "[1, 2"], **kw),
+         [0, 0, 1]),
+        (lambda **kw: scale(
+            "Pace?", low_label="Too slow", high_label="Too fast", **kw
+        ), [1, 2, 2, 5]),
+        (lambda **kw: ranking("Order?", ["One", "Two", "Three"], top_n=2,
+                              **kw), [[1, 0], [1, 2]]),
+        (lambda **kw: open_text("Why?", max_chars=500, notes_answers=True,
+                                **kw), NASTY_ANSWERS),
+        (lambda **kw: mc("Svenska?", ["Ja", "Nej"], locale="sv", **kw), [0]),
+        (lambda **kw: word_cloud("Words?", **kw),
+         ["apple pear \U0001f600", "pear plum", "smörgås\u2028\u03b1\u03b2"]),
+        (lambda **kw: word_cloud("Typeset?", render="scaled", separators=",",
+                                 notes_answers=True, **kw),
+         ["x_y,50%off", "x_y,x{y}z,ünï\U0001f600\x07"]),
+        (lambda **kw: pin_image("Where?", "pin.png", allow_comment=True,
+                                notes_answers=True, **kw),
+         [[{"x": 0.3, "y": 0.4, "comment": "här \U0001f600 \x07 \u03b1"}]]),
+        (lambda **kw: pin_text("Which line?", PIN_TEXT_CONTENT, **kw),
+         [[{"x": 0.5, "y": 0.75}]]),
+    ]
+    polls = []
+    for helper, answers in asked:
+        polls.append(helper(**auto))
+        for answer in answers:
+            store.record(polls[-1].hash, answer)
+    _start_registration_run(store)
+    snippets = [helper(notes_results=True, **auto) for helper, _ in asked]
+    snippets.append(
+        mc("Unanswered?", ["Gamma", "Delta"], notes_options=True, **auto)
+    )
+    snippets.append(poll_results(polls[0], store=store))
+    return snippets
+
+
+def _built_text(directory, name, snippets, *, preamble=None):
+    frames = []
+    for index, snippet in enumerate(snippets):
+        (directory / f"q{index}.tex").write_text(snippet, encoding="utf-8")
+        frames.append(f"\\begin{{frame}}\n\\input{{q{index}}}\n\\end{{frame}}")
+    if preamble is None:
+        preamble = f"{NOTES_DOCUMENT_CLASSES[name]}\n\\usepackage{{graphicx}}"
+    (directory / f"{name}.tex").write_text(
+        f"{preamble}\n"
+        "\\begin{document}\n" + "\n".join(frames) + "\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    latex = subprocess.run(
+        ["pdflatex", "-interaction=nonstopmode", f"{name}.tex"],
+        cwd=directory, capture_output=True, text=True, timeout=120,
+    )
+    log = (directory / f"{name}.log").read_text(errors="replace")
+    assert [line for line in log.splitlines() if line.startswith("!")] == []
+    assert latex.returncode == 0, latex.stdout[-2000:]
+    text = subprocess.run(
+        ["pdftotext", f"{name}.pdf", "-"],
+        cwd=directory, capture_output=True, text=True, check=True,
+    ).stdout
+    return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+@needs_pdflatex
+def test_compiled_notes_show_the_results_and_the_slides_do_not(
+    tmp_path, monkeypatch
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    snippets = _notes_snippets(common)
+
+    notes = _built_text(tmp_path, "beamerarticle", snippets)
+    slides = _built_text(tmp_path, "beamer", snippets)
+
+    for shown in (
+        "How the class answered (3 responses):",
+        "Alpha Beta 50% [1, 2 2 (67 %) 1 (33 %) 0 (0 %)",
+        "Mean 2.5, median 2.0, standard deviation 1.5.",
+        "Mean rank Ranked by",
+        "(file: notes.txt)",
+        "Look (image: my plot) here",
+        "Så svarade klassen (ett svar):",
+        "Gamma",
+        "Words counted: 5. Different words: 4.",
+        "50%off",
+        "x{y}z",
+        "??",
+        "Comments on the pins: • här ? ? ?",
+        "def f(x): return x # 100% {ok} ~$^",
+    ):
+        assert shown in notes, shown
+    assert notes.count("How the class answered") == 9
+    assert slides.count("How the class answered") == 1
+    assert "Mean rank" not in slides and "notes.txt" not in slides
+    assert "Pins placed" not in slides and "x_y" not in slides
+    drawn = {"heat.png"}
+    if latex_module._optional_module("wordcloud"):
+        drawn.add("cloud.png")
+    assert {
+        path.name.rsplit("-", 1)[1]
+        for path in (tmp_path / QR_SUBPATH).glob("*.png")
+    } == drawn
+@
+
+The reprinted pin text must keep its columns on the page, under both
+font encodings a deck may choose, in the typewriter reprint and in the
+listing of code, which the log shows was read.  The test measures them
+where they are drawn: [[pdftotext -bbox]] gives each word's left and
+right edge, and a column is a third of the width of [[def]].  The tab
+before [[return]] is eight columns, and the two spaces before [[#]] are
+two.  Its [[-layout]] text is no measure, since it guesses spaces from
+the gaps: on a page whose boxes put [[#]] exactly two columns after
+[[x]], it printed one space between them.
+
+<<test functions>>=
+def _word_boxes(pdf):
+    boxes = subprocess.run(
+        ["pdftotext", "-bbox", pdf.name, "-"],
+        cwd=pdf.parent, capture_output=True, text=True, check=True,
+    ).stdout
+    return [
+        (html.unescape(text), float(left), float(right))
+        for left, right, text in re.findall(
+            r'<word xMin="([\d.]+)" yMin="[\d.]+" xMax="([\d.]+)"'
+            r' yMax="[\d.]+">([^<]*)</word>',
+            boxes,
+        )
+    ]
+
+
+def _unwrapped_log(directory, name):
+    log = (directory / f"{name}.log").read_text(errors="replace")
+    return re.sub(r"(?m)^(.{79})\n", r"\1", log)
+
+
+@needs_pdflatex
+@pytest.mark.parametrize("encoding", ["OT1", "T1"])
+@pytest.mark.parametrize("language", [None, "python"])
+def test_compiled_pin_text_keeps_its_columns(
+    tmp_path, monkeypatch, encoding, language
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    auto = dict(layout="auto", language=language, **common)
+    poll = pin_text("Which line?", PIN_TEXT_CONTENT, **auto)
+    common["store"].record(poll.hash, [{"x": 0.5, "y": 0.75}])
+    _start_registration_run(common["store"])
+    snippet = pin_text(
+        "Which line?", PIN_TEXT_CONTENT, notes_results=True, **auto
+    )
+
+    _built_text(
+        tmp_path, "columns", [snippet],
+        preamble=f"\\documentclass{{article}}\n"
+        f"\\usepackage[{encoding}]{{fontenc}}\n\\usepackage{{beamerarticle}}"
+        "\n\\usepackage{fancyvrb}",
+    )
+
+    listed = f"Q-{poll.prefix}-code.tex" in _unwrapped_log(tmp_path, "columns")
+    assert listed == (language is not None)
+    words = _word_boxes(tmp_path / "columns.pdf")
+    texts = [text for text, _, _ in words]
+    at = max(
+        i for i in range(2, len(texts))
+        if texts[i - 2:i + 3] == ["def", "f(x):", "return", "x", "#"]
+    )
+    define, line = words[at - 2], words[at]
+    x, comment = words[at + 1], words[at + 2]
+    column = (define[2] - define[1]) / 3
+    assert (line[1] - define[1]) / column == pytest.approx(8, abs=0.1)
+    assert (comment[1] - x[2]) / column == pytest.approx(2, abs=0.1)
+@
+
+Two code pin texts in one document, one in each layout that writes
+notes, read the style once between them.  The slides are not built
+here: a code target on a slide is a [[minted]] environment, which needs
+the package, its shell escape and a fragile frame, and the slide's
+branch is the same with or without the notes keywords, which the tests
+of the keywords check.
+
+<<test functions>>=
+@needs_pdflatex
+def test_code_pin_texts_read_their_style_once(tmp_path, monkeypatch):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    asked = [
+        dict(layout="auto", content=PIN_TEXT_CONTENT),
+        dict(layout="article", content="while True:\n    pass\n"),
+    ]
+    for kw in asked:
+        poll = pin_text("Which line?", language="python", **kw, **common)
+        common["store"].record(poll.hash, [{"x": 0.5, "y": 0.75}])
+    _start_registration_run(common["store"])
+    snippets = [
+        pin_text(
+            "Which line?", language="python", notes_results=True,
+            **kw, **common,
+        )
+        for kw in asked
+    ]
+
+    _built_text(
+        tmp_path, "notes", snippets,
+        preamble="\\documentclass{article}\n\\usepackage{beamerarticle}"
+        "\n\\usepackage{fancyvrb}",
+    )
+
+    notes = _unwrapped_log(tmp_path, "notes")
+    assert notes.count(latex_module.NOTES_PYGMENTS_STYLE) == 1
+    assert notes.count("-code.tex") == 2
+@
+
+A document without [[graphicx]] and [[xcolor]], a plain [[article]],
+gets the text forms of the same notes and still compiles.
+
+<<test functions>>=
+@needs_pdflatex
+def test_notes_without_graphicx_or_xcolor_fall_back_to_text(
+    tmp_path, monkeypatch
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    snippets = [
+        snippet for snippet in _notes_snippets(common) if "\\mode<" in snippet
+    ]
+
+    plain = _built_text(
+        tmp_path, "plain", snippets,
+        preamble="\\documentclass{article}\n\\usepackage{beamerarticle}"
+        "\n\\let\\includegraphics\\undefined"
+        "\n\\let\\colorbox\\undefined",
+    )
+
+    assert "pear apple plum smörgås" in plain
+    assert "50%off x{y}z" in plain
+    assert "def f(x): return x" in plain
+@
+
+Every character on the list of [[_typesettable]] must compile in each
+of the documents it was probed in, in running text and in code, or the
+list promises what it cannot keep.
+
+<<test functions>>=
+TYPESETTABLE_DOCUMENTS = (
+    "\\documentclass{article}",
+    "\\documentclass{article}\n\\usepackage[T1]{fontenc}",
+    "\\documentclass{article}\n\\usepackage{beamerarticle}",
+    "\\documentclass{beamer}",
+)
+
+
+@needs_pdflatex
+@pytest.mark.parametrize("preamble", TYPESETTABLE_DOCUMENTS)
+def test_every_typesettable_character_compiles(tmp_path, preamble):
+    text = "".join(sorted(PDFLATEX_TEXT))
+    text += " \U0001f600 \u2028 \x07 \u03b1\u03b2"
+    rendered = latex_module._open_answer_latex(
+        f"{text} `{text}`",
+        latex_module._LabelMacros(ENGLISH, NOTES_LABEL_MACROS),
+    )
+    if "{beamer}" in preamble:
+        rendered = f"\\begin{{frame}}\n{rendered}\n\\end{{frame}}"
+    (tmp_path / "doc.tex").write_text(
+        f"{preamble}\n\\begin{{document}}\n{rendered}\n\\end{{document}}\n",
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        ["pdflatex", "-interaction=nonstopmode", "doc.tex"],
+        cwd=tmp_path, capture_output=True, timeout=120,
+    )
+
+    log = (tmp_path / "doc.log").read_text(errors="replace")
+    assert [line for line in log.splitlines() if line.startswith("!")] == []
+    assert (tmp_path / "doc.pdf").exists()
+@
+
 The multiple-choice wrapper exists for author convenience: slide sources should
 look like the question being asked, not like dataclass construction.  It still
 delegates immediately so no rendering rule can drift from the generic path.
@@ -2785,7 +5729,11 @@ def mc(
     show_url: bool | None = None,
     layout: str = DEFAULT_LAYOUT,
     locale: str | None = None,
-) -> str:
+    notes_results: bool | None = None,
+    notes_since: str | date | datetime | None = None,
+    notes_answers: bool | None = None,
+    notes_options: bool | None = None,
+) -> Poll:
     """Return LaTeX for a multiple-choice question.
 
     Backtick pairs in ``text`` and ``options`` mark inline code, as in
@@ -2812,6 +5760,10 @@ def mc(
         show_url=show_url,
         layout=layout,
         locale=locale,
+        notes_results=notes_results,
+        notes_since=notes_since,
+        notes_answers=notes_answers,
+        notes_options=notes_options,
     )
 @
 
@@ -2837,7 +5789,11 @@ def open_text(
     show_url: bool | None = None,
     layout: str = DEFAULT_LAYOUT,
     locale: str | None = None,
-) -> str:
+    notes_results: bool | None = None,
+    notes_since: str | date | datetime | None = None,
+    notes_answers: bool | None = None,
+    notes_options: bool | None = None,
+) -> Poll:
     """Return LaTeX for an open free-text question."""
 
     active_store = store or Store()
@@ -2859,6 +5815,10 @@ def open_text(
         show_url=show_url,
         layout=layout,
         locale=locale,
+        notes_results=notes_results,
+        notes_since=notes_since,
+        notes_answers=notes_answers,
+        notes_options=notes_options,
     )
 @
 
@@ -2886,7 +5846,11 @@ def scale(
     show_url: bool | None = None,
     layout: str = DEFAULT_LAYOUT,
     locale: str | None = None,
-) -> str:
+    notes_results: bool | None = None,
+    notes_since: str | date | datetime | None = None,
+    notes_answers: bool | None = None,
+    notes_options: bool | None = None,
+) -> Poll:
     """Return LaTeX for a numeric scale question."""
 
     active_store = store or Store()
@@ -2910,6 +5874,10 @@ def scale(
         show_url=show_url,
         layout=layout,
         locale=locale,
+        notes_results=notes_results,
+        notes_since=notes_since,
+        notes_answers=notes_answers,
+        notes_options=notes_options,
     )
 @
 
@@ -2944,7 +5912,11 @@ def word_cloud(
     show_url: bool | None = None,
     layout: str = DEFAULT_LAYOUT,
     locale: str | None = None,
-) -> str:
+    notes_results: bool | None = None,
+    notes_since: str | date | datetime | None = None,
+    notes_answers: bool | None = None,
+    notes_options: bool | None = None,
+) -> Poll:
     """Return LaTeX for a word-cloud question.
 
     Visualisation parameters (``split_words``, ``separators``,
@@ -2980,6 +5952,10 @@ def word_cloud(
         show_url=show_url,
         layout=layout,
         locale=locale,
+        notes_results=notes_results,
+        notes_since=notes_since,
+        notes_answers=notes_answers,
+        notes_options=notes_options,
     )
 @
 
@@ -3009,7 +5985,11 @@ def ranking(
     show_url: bool | None = None,
     layout: str = DEFAULT_LAYOUT,
     locale: str | None = None,
-) -> str:
+    notes_results: bool | None = None,
+    notes_since: str | date | datetime | None = None,
+    notes_answers: bool | None = None,
+    notes_options: bool | None = None,
+) -> Poll:
     """Return LaTeX for a ranking question.
 
     ``top_n`` caps how many items a respondent ranks: ``None`` asks for a
@@ -3038,6 +6018,10 @@ def ranking(
         show_url=show_url,
         layout=layout,
         locale=locale,
+        notes_results=notes_results,
+        notes_since=notes_since,
+        notes_answers=notes_answers,
+        notes_options=notes_options,
     )
 @
 
@@ -3072,7 +6056,11 @@ def pin_image(
     show_url: bool | None = None,
     layout: str = DEFAULT_LAYOUT,
     locale: str | None = None,
-) -> str:
+    notes_results: bool | None = None,
+    notes_since: str | date | datetime | None = None,
+    notes_answers: bool | None = None,
+    notes_options: bool | None = None,
+) -> Poll:
     """Return LaTeX for a pin-on-image question.
 
     Reads the image file, registers its bytes with the store so the
@@ -3107,6 +6095,10 @@ def pin_image(
         show_url=show_url,
         layout=layout,
         locale=locale,
+        notes_results=notes_results,
+        notes_since=notes_since,
+        notes_answers=notes_answers,
+        notes_options=notes_options,
     )
 @
 
@@ -3163,7 +6155,11 @@ def pin_text(
     show_url: bool | None = None,
     layout: str = DEFAULT_LAYOUT,
     locale: str | None = None,
-) -> str:
+    notes_results: bool | None = None,
+    notes_since: str | date | datetime | None = None,
+    notes_answers: bool | None = None,
+    notes_options: bool | None = None,
+) -> Poll:
     """Return LaTeX for a pin-on-text question.
 
     The target ``content`` is one raw string shown both on the slide
@@ -3200,7 +6196,190 @@ def pin_text(
         show_url=show_url,
         layout=layout,
         locale=locale,
+        notes_results=notes_results,
+        notes_since=notes_since,
+        notes_answers=notes_answers,
+        notes_options=notes_options,
     )
+@
+
+\subsection{Results anywhere}
+\label{sec:poll-results}
+
+The results right after the prompt (\cref{sec:notes-keywords}) come
+before the explanation, which suits a record but spoils a set of notes
+written try first, tell later: there the reader should meet the question,
+think, read the discussion, and only then see what the class answered.
+[[poll_results]] returns the same results (\cref{sec:results-latex}) for
+the author to place wherever the discussion ends.  It is plain LaTeX
+with no [[\mode]] around it, since the author decides where it goes: in
+[[\mode<article>]] for the notes only, or on a slide of last year's
+answers.
+
+The question is named in whichever form the deck has at hand.  The
+usual one is the helper's own result, [[q = mc(...)]], [[print(q)]] and
+later [[print(poll_results(q))]], which works because a PythonTeX run is
+one process, so the variable lives on across the blocks of a session.
+A [[Question]] is hashed, and a prefix, as the slide and the command
+line show it, is looked up in the store.  With nothing named it is the
+question this run registered last in the store, which is the poll just
+asked when the call comes right after the discussion of it.  A run that
+has registered nothing has no such question, and a guess at one from an
+earlier build could print another question's answers, so that is an
+error that says what to pass instead; so is a prefix or a question the
+store does not know.  The words come from the same catalogue as the
+slides' (\cref{sec:slide-labels}), and the pictures go where the
+helpers put them, the QR directory (\cref{sec:results-pictures}), which
+is also a keyword here.
+
+<<functions>>=
+def poll_results(
+    target: Poll | Question | str | None = None,
+    *,
+    store: Store | None = None,
+    since: str | date | datetime | None = None,
+    answers: bool = False,
+    locale: str | None = None,
+    qr_dir: str | Path | None = None,
+) -> str:
+    """Return LaTeX with the class's answers to a question, or "".
+
+    `target` is what a helper returned (`q = mc(...)`), a `Question`,
+    a URL prefix, or `None` for the question this run registered last
+    in `store`.  `since` keeps the answers recorded from that moment on
+    (a date, a datetime or ISO 8601 text).  The respondents' own words
+    are printed only when `answers` is true.  The labels follow
+    `locale` as the slides do.  A word cloud's and a pin image's
+    pictures are written into `qr_dir` (default: the `qr_dir` setting).
+    """
+
+    active_store = store or Store()
+    full_hash = _poll_target_hash(target, active_store)
+    try:
+        active_store.metadata(full_hash)
+    except KeyError:
+        raise ValueError(
+            "the store has no such question; register it with a helper"
+            " first"
+        ) from None
+    results = active_store.results(full_hash, since=since)
+    return results_latex(
+        results,
+        catalogue=_slide_catalogue(locale),
+        answers=answers,
+        picture_dir=Path(qr_dir or get_setting(QR_DIR_CONFIG, DEFAULT_QR_DIR)),
+        image=_stored_image(active_store, results),
+    )
+@
+
+A [[Poll]] is also a string, so it is told apart before a prefix is.
+
+<<functions>>=
+def _poll_target_hash(
+    target: Poll | Question | str | None, store: Store
+) -> str:
+    if isinstance(target, Poll):
+        return target.hash
+    if isinstance(target, Question):
+        return question_hash(target)
+    if target is None:
+        full_hash = store.last_registered()
+        if full_hash is None:
+            raise ValueError(
+                "this run has registered no question in the store yet;"
+                " pass the poll: q = mc(...), print(q), and later"
+                " print(poll_results(q))"
+            )
+        return full_hash
+    full_hash = store.resolve(target)
+    if full_hash is None:
+        raise ValueError(
+            f"no single question in the store has the prefix {target!r}"
+        )
+    return full_hash
+@
+
+Every form of the target names the same question, and the last
+registered question is the default; a question without answers gives
+nothing.
+
+<<test functions>>=
+def test_poll_results_find_the_question_in_every_form(tmp_path, monkeypatch):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    store = common["store"]
+    _start_registration_run(store)
+    poll = mc("Which?", ["A", "B"], **common)
+    store.record(poll.hash, 0)
+    expected = results_latex(store.results(poll.hash))
+
+    assert expected.startswith("\\providecommand")
+    assert poll_results(poll, store=store) == expected
+    assert poll_results(poll.question, store=store) == expected
+    assert poll_results(poll.prefix, store=store) == expected
+    assert poll_results(store=store) == expected
+    assert type(poll_results(poll, store=store)) is str
+    open_text("Why?", **common)
+    assert poll_results(store=store) == ""
+@
+
+Without a question, the error tells the author what to write; a prefix
+or a question the store has never seen is an error too, rather than an
+empty result that would look like a poll nobody answered.
+
+<<test functions>>=
+def test_poll_results_refuse_what_they_cannot_find(tmp_path, monkeypatch):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    store = common["store"]
+    mc("Which?", ["A", "B"], **common)
+    _start_registration_run(store)
+
+    with pytest.raises(ValueError, match=r"poll_results\(q\)"):
+        poll_results(store=store)
+    with pytest.raises(ValueError, match="zzzz"):
+        poll_results("zzzz", store=store)
+    with pytest.raises(ValueError, match="no such question"):
+        poll_results(MCQuestion("Never?", ("A", "B")), store=store)
+@
+
+The cut, the respondents' words and the language are the caller's, as
+for the helpers.
+
+<<test functions>>=
+def test_poll_results_take_a_since_the_answers_and_a_locale(
+    tmp_path, monkeypatch
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    store = common["store"]
+    poll = open_text("Why?", **common)
+    store.record(poll.hash, "Because")
+
+    assert poll_results(poll, store=store, since="2999-01-01") == ""
+    assert "Because" not in poll_results(poll, store=store)
+    assert "\\item Because" in poll_results(
+        poll, store=store, answers=True, since=date(2000, 1, 1)
+    )
+    assert "{Så svarade klassen (ett svar):}" in poll_results(
+        poll, store=store, locale="sv"
+    )
+
+
+def test_poll_results_draw_their_pictures_in_the_qr_directory(
+    tmp_path, monkeypatch
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    store = common["store"]
+    (tmp_path / "pin.png").write_bytes(_plain_png(40, 20))
+    poll = pin_image("Where?", "pin.png", **common)
+    store.record(poll.hash, [{"x": 0.5, "y": 0.5}])
+
+    by_default = poll_results(poll, store=store)
+    elsewhere = poll_results(poll, store=store, qr_dir="pictures")
+
+    name = f"Q-{poll.prefix}-heat.png"
+    assert f"{{{QR_SUBPATH}/{name}}}" in by_default
+    assert f"{{pictures/{name}}}" in elsewhere
+    assert (tmp_path / QR_SUBPATH / name).exists()
+    assert (tmp_path / "pictures" / name).exists()
 @
 
 \section{Web-only context}
@@ -3825,6 +7004,111 @@ def test_helpers_resolve_the_context_into_the_stored_question(
     assert (download.filename, download.label) == ("sales.csv", "Sales")
     assert download.size == len(SALES_CSV)
     assert store.load_image(download.sha256) == SALES_CSV
+@
+
+Every helper returns a [[Poll]] of the question it registered
+(\cref{sec:poll}).
+
+<<test functions>>=
+@pytest.mark.parametrize("factory", HELPER_FACTORIES)
+def test_every_helper_returns_a_poll_of_its_question(
+    tmp_path, monkeypatch, factory
+):
+    monkeypatch.chdir(tmp_path)
+    store = Store(tmp_path / "mentipy.json", min_prefix=4)
+
+    poll = factory(
+        store=store, base_url="http://example.test:8080", qr_dir=DEFAULT_QR_DIR
+    )
+
+    [entry] = store.all_questions()
+    assert isinstance(poll, Poll)
+    assert (poll.hash, poll.prefix) == (entry["hash"], entry["url_prefix"])
+    assert question_hash(poll.question) == poll.hash
+@
+
+The keywords of the notes (\cref{sec:notes-keywords}) go through every
+helper too.  Each kind gets one answer of its own shape, so that the
+results have something to show, and then a second build with every
+keyword on.  The slide half must be the bytes it was, the store must be
+the bytes it was, since the keywords are rendering only, and the notes
+half must have the results; a since after the answer must take them
+away again.  The slide layout ignores the keywords altogether.
+
+<<test functions>>=
+NOTES_SAMPLE_ANSWERS = {
+    "mc": 1,
+    "open_text": "Because",
+    "scale": 4,
+    "word_cloud": "apple pear",
+    "ranking": [1, 0],
+    "pin_image": [{"x": 0.5, "y": 0.5}],
+    "pin_text": [{"x": 0.5, "y": 0.5}],
+}
+NOTES_FACTORIES = [
+    pytest.param(param.values[0], NOTES_SAMPLE_ANSWERS[param.id], id=param.id)
+    for param in HELPER_FACTORIES
+]
+EVERY_NOTES_KEYWORD = dict(
+    notes_results=True,
+    notes_since="2000-01-01",
+    notes_answers=True,
+    notes_options=True,
+)
+
+
+@pytest.mark.parametrize("factory, answer", NOTES_FACTORIES)
+def test_every_helper_takes_the_notes_keywords_and_leaves_the_slide(
+    tmp_path, monkeypatch, factory, answer
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    store = common["store"]
+    plain = factory(layout="auto", **common)
+    store.record(plain.hash, answer)
+    built = store.path.read_bytes()
+
+    _start_registration_run(store)
+    noted = factory(layout="auto", **EVERY_NOTES_KEYWORD, **common)
+    assert store.path.read_bytes() == built
+    assert _halves(noted)[0] == _halves(plain)[0]
+    assert "mentipyclassansweredone" in _halves(noted)[1]
+
+    _start_registration_run(store)
+    later = factory(
+        layout="auto", notes_results=True, notes_since="2999-01-01", **common
+    )
+    assert later == plain
+
+    _start_registration_run(store)
+    slide = factory(layout="slide", **EVERY_NOTES_KEYWORD, **common)
+    assert slide == factory(layout="slide", **common)
+@
+
+[[notes_answers]] changes only what a kind with the respondents' own
+words prints, and in most kinds there are none, so that the results
+alone cannot show whether a helper passed it on.  The last test
+therefore watches the hand-over itself: it wraps the real [[question]],
+which still does all its work, and checks that each helper gave it
+every keyword as the deck wrote it.
+
+<<test functions>>=
+@pytest.mark.parametrize("factory", HELPER_FACTORIES)
+def test_every_helper_hands_the_notes_keywords_on(
+    tmp_path, monkeypatch, factory
+):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    real_question = latex_module.question
+    handed = {}
+
+    def watched(prompt, **keywords):
+        handed.update(keywords)
+        return real_question(prompt, **keywords)
+
+    monkeypatch.setattr(latex_module, "question", watched)
+    keywords = dict(EVERY_NOTES_KEYWORD, notes_options=False)
+    factory(**keywords, **common)
+
+    assert {key: handed[key] for key in keywords} == keywords
 @
 
 The word-cloud wrapper meets the same registration contract as
@@ -5280,6 +8564,37 @@ def test_pin_image_reads_the_image_relative_to_the_base_dir(book, tmp_path):
     assert (deck / "mentipy-images").is_dir()
 @
 
+The pictures of the notes follow the same rule as the QR codes: the file
+lands in the deck, and the LaTeX names it as the author wrote the QR
+directory, for the book's search path to find.
+
+<<test functions>>=
+def test_the_notes_pictures_land_under_the_base_dir(
+    book, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MENTIPY_CONFIG", str(tmp_path / "config.json"))
+    deck = tmp_path / "deck"
+    deck.mkdir()
+    (deck / "pin.png").write_bytes(_plain_png(40, 20))
+    set_base_dir("../deck")
+    common = dict(
+        store=Store("mentipy.json", min_prefix=4),
+        base_url="http://example.test:8080",
+        qr_dir="mentipy-obj",
+        layout="article",
+    )
+    poll = pin_image("Where?", "pin.png", **common)
+    common["store"].record(poll.hash, [{"x": 0.5, "y": 0.5}])
+    _start_registration_run()
+
+    rendered = pin_image("Where?", "pin.png", notes_results=True, **common)
+
+    name = f"Q-{poll.prefix}-heat.png"
+    assert f"{{mentipy-obj/{name}}}" in rendered
+    assert (deck / "mentipy-obj" / name).exists()
+    assert list(book.iterdir()) == []
+@
+
 Context files are read through the base directory as well, and a
 download's bytes land in the deck's store, not the book's.
 
@@ -5511,10 +8826,16 @@ def test_write_snippet_writes_under_the_base_dir(book, tmp_path):
 @
 
 <<test [[latex.py]]>>=
+from datetime import date
+import copy
 import hashlib
+import html
 import io
 import json
+import logging
 import os
+import pickle
+import re
 import shutil
 import subprocess
 import sys
@@ -5522,7 +8843,7 @@ import unicodedata
 
 import pytest
 
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from mentipy.catalogue import MESSAGES, Catalogue
 import mentipy.latex as latex_module

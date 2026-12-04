@@ -152,6 +152,10 @@ def latex_pydoc_excerpt():
             lines.append(line)
         if stripped.startswith("file_download("):
             lines.append(line)
+        if stripped.startswith("poll_results("):
+            lines.append(line)
+        if stripped.startswith("results_latex("):
+            lines.append(line)
     return "\n".join(lines)
 
 
@@ -1343,7 +1347,9 @@ print(render_help_excerpt())
 
 On the Python side, [[python -m pydoc mentipy.latex]] lists the render helpers
 exported from the LaTeX module, together with [[write_snippet]], which
-\cref{sec:binding-decks} puts to use:
+\cref{sec:binding-decks} puts to use, and [[poll_results]] and
+[[results_latex]], which put the class's answers in the notes
+(\cref{sec:answers-in-notes}):
 
 \begin{minted}{text}
 python -m pydoc mentipy.latex
@@ -1471,6 +1477,301 @@ Rendered in the document, that call becomes:
   can keep the exercise styling while suppressing the printed link, and
   QR-bearing layouts keep the canonical URL in the sidecar instead.
 }
+
+\subsection{Answers in the Notes}
+\label{sec:answers-in-notes}
+
+\leavevmode\ltnote{%
+  \textbf{Variation pattern}: Contrast, then generalisation.
+
+  \textbf{What varies}: Where the class's answers stand in the notes:
+  right after the prompt, through the keyword of the [[mc]] example, or
+  after the explanation, placed by hand in the [[scale]] example.
+
+  \textbf{What stays invariant}: The answers in the store and the
+  renderer that turns them into \LaTeX.
+
+  \textbf{Why this order}: The keyword comes first because it is a
+  one-word change to a deck that already exists, and its output is the
+  thing the second example moves.  The second example puts its own
+  explanation, the paragraph about [[poll_results]], between the
+  question and its results, so the manual is laid out in the order it
+  recommends.  The keywords, the privacy rule and what each kind shows
+  come after both, once the reader has seen one table of results.
+}%
+A deck's notes, the article half that [[layout="auto"]] gives a
+[[beamerarticle]] document, or the [[article]] layouts above, show a
+poll as its prompt alone.  After the lecture the notes have two kinds
+of reader: the students, for whom they are the record of what the
+class answered, and the lecturer, looking back on the lecture or
+comparing it with next year's.  Both get the class's answers when the
+helper is asked for them with [[notes_results=True]].
+
+\begin{pycode}
+# A throwaway store holding a few answers, so that the examples below
+# have results to show; the manual's own store is left alone.  Each
+# question is registered right before its example registers it again,
+# since registrations in a row are one ask and others are a repeat.
+import pathlib
+
+from mentipy.questions import MCQuestion, ScaleQuestion
+from mentipy.store import Store
+
+for stale in pathlib.Path("mentipy-obj").glob("notes-example*"):
+    if stale.is_file():
+        stale.unlink()
+answered = Store("mentipy-obj/notes-example.json")
+
+
+def answer(prompt, values):
+    full_hash = answered.resolve(answered.register(prompt))
+    for value in values:
+        answered.record(full_hash, value)
+
+
+answer(
+    MCQuestion(
+        "Which structure suits a queue of print jobs?",
+        ("A list", "A `deque`", "A set"),
+    ),
+    (1, 1, 0, 1, 2, 1, 0),
+)
+\end{pycode}
+
+\begin{pyblock}
+from mentipy.latex import mc
+
+print(
+    mc(
+        "Which structure suits a queue of print jobs?",
+        ["A list", "A `deque`", "A set"],
+        store=answered,
+        base_url="http://localhost:8080",
+        qr_dir="mentipy-obj",
+        layout="article",
+        notes_results=True,
+    )
+)
+\end{pyblock}
+
+With seven answers in the store, that call becomes:
+
+\printpythontex
+
+The results then stand before any explanation, which tells a reader of
+the notes how the class answered before they have thought about the
+question themselves.  A deck that lets the room try first and explains
+afterwards keeps that order in the notes by placing the results itself,
+after the explanation, with [[poll_results]]:
+
+\begin{pycode}
+answer(
+    ScaleQuestion(
+        "How sure are you of your answer?",
+        low=1,
+        high=5,
+        low_label="guessing",
+        high_label="certain",
+    ),
+    (2, 4, 3, 5, 2, 3, 4),
+)
+\end{pycode}
+
+\begin{pyblock}
+from mentipy.latex import poll_results, scale
+
+q = scale(
+    "How sure are you of your answer?",
+    low=1,
+    high=5,
+    low_label="guessing",
+    high_label="certain",
+    store=answered,
+    base_url="http://localhost:8080",
+    qr_dir="mentipy-obj",
+    layout="article",
+)
+print(q)
+\end{pyblock}
+
+\printpythontex
+
+This paragraph stands for the explanation.  [[q]] is what [[scale]]
+returned: the \LaTeX{} that was printed, as a string, which also
+carries the question, so a later block can ask for its results from
+the same store.
+Variables live on from one PythonTeX block to the next in a session.
+In a Beamer deck the results go in [[\mode<article>{...}]], since
+[[poll_results]] returns plain \LaTeX{} for the author to place, or on a
+slide of their own, say last year's answers:
+
+\begin{pyblock}
+print(poll_results(q, store=answered))
+\end{pyblock}
+
+\printpythontex
+
+[[poll_results]] also takes a URL prefix, a [[Question]], or nothing at
+all, which means the question the build registered last.  It returns an
+empty string when nobody has answered, so a deck can print it
+unconditionally.  The string a helper returns is a [[Poll]], a [[str]]
+with the attributes [[prefix]], [[hash]] and [[question]]; string
+operations such as [[q + "\n"]] return a plain [[str]] without them, so
+keep the value a helper returned in its own variable.
+
+\paragraph{The keywords.}  Every helper takes four keywords for the
+notes, and every [[mentipy render]] subcommand takes them as flags,
+[[--notes-results]] and so on.  None of them changes the slide, the web
+pages or the question's identity.
+\begin{description}
+\item[ [[notes_results]] ] shows the class's answers after the prompt,
+  in the [[article]], [[article+qr]] and [[auto]] layouts.  [[None]],
+  the default, follows the config key [[notes_results]], which is off
+  unless set, for instance with
+  [[mentipy config notes_results --set true]].
+\item[ [[notes_since]] ] counts only the answers recorded from a moment
+  on: a date (local midnight), a datetime, or ISO text such as
+  [[2026-08-25]] or [[2026-08-25T10:15]].  A store reused from one year
+  to the next holds every class's answers, and this keeps this year's.
+\item[ [[notes_answers]] ] prints the respondents' own words, see below.
+  It follows the config key [[notes_answers]], off by default.
+\item[ [[notes_options]] ] lists the choices after the prompt (those of
+  a multiple-choice or ranking question, the range of a scale), for a
+  reader of the notes who cannot try the poll and would otherwise read
+  about options the notes never show.  It follows the config key
+  [[notes_options]], off by default.  When the results are shown, they
+  list every option already, so the list is left out.
+\end{description}
+
+[[notes_since]] has no config key, because the config file belongs to
+the user, not to a deck: a date set there would silently cut the
+answers of every deck on the machine, last year's included.  A deck
+passes it with its shared keywords, as it passes its language
+(\cref{sec:locale}):
+
+\begin{minted}{python}
+common = {
+    "store": Store("mentipy.json"),
+    "notes_results": True,
+    "notes_since": "2026-08-25",
+}
+print(mc("Which structure suits a queue of print jobs?", options, **common))
+\end{minted}
+
+\paragraph{The respondents' own words.}  Notes are handed to students
+and often published, and a free-text answer can say anything about
+anyone in the room.  The notes therefore summarise by default: counts,
+bars, means, the number of pins.  Open answers, the comments on pins,
+and a word cloud that keeps whole answers or splits them at separators
+of your choosing, such as commas, which leaves phrases as the students
+wrote them, are printed only with [[notes_answers=True]]; a cloud split
+into single words at the default separators is drawn by default.  Read what the
+class wrote before you turn it on for notes that leave your hands.
+
+\paragraph{What each kind shows.}  Every kind begins with the number of
+responses, followed by what \cref{tab:notes-results-kinds} lists.
+
+\begin{table}
+  \begin{sidecaption}{%
+    What the notes show of each kind of question, by default and with
+    [[notes_answers=True]].  Only the free text of the class, and a
+    cloud of its whole answers or phrases, waits for the keyword.
+  }[tab:notes-results-kinds]
+    \footnotesize
+    \begin{tabular}{@{}>{\raggedright}p{0.2\linewidth}
+        >{\raggedright}p{0.42\linewidth}
+        >{\raggedright\arraybackslash}p{0.26\linewidth}@{}}
+      \toprule
+      \textbf{Kind} & \textbf{Shown} & \textbf{Added by
+      [[notes_answers]]} \\
+      \midrule
+      Choice & A bar per option with its count and share, the most
+      chosen in bold; for several answers, the shares are of
+      respondents & --- \\
+      Scale & A bar per value with its count, the end labels; mean,
+      median and standard deviation & --- \\
+      Ranking & The options by mean rank, with how many ranked each &
+      --- \\
+      Open text & The mean length & The answers, with files and images
+      named \\
+      Word cloud & The number of words and of different words, and the
+      cloud & --- \\
+      Cloud of whole answers or of phrases (own separators) & The number
+      of items and of different ones & The cloud \\
+      Pin on image & The number of pins and the heat map over the image
+      & The comments \\
+      Pin on text & The number of pins and the target with heat under
+      each character & The comments \\
+      \bottomrule
+    \end{tabular}
+  \end{sidecaption}
+\end{table}
+
+A question asked twice in one build (\cref{sec:asking-before-and-after})
+shows its results at its first ask only.  The two asks share one pool of
+answers, so the second would print the same results again; it shows the
+prompt alone.
+
+\paragraph{Pictures and packages.}  A word cloud and a pin image's heat
+map are pictures, which the helper draws as PNG files in the QR
+directory, [[Q-<prefix>-cloud.png]] and [[Q-<prefix>-heat.png]], beside
+the question's QR code.  The cloud is the drawn one of the web page when
+the optional \texttt{mentipy[wordcloud]} extra is installed and the question
+keeps the default [[render="svg"]]; otherwise it is a typeset cloud of
+scaled words, or a table for [[render="table"]].  A pin text in a
+programming language is set in its syntax colours from two more files
+there, [[Q-<prefix>-code.tex]] and [[mentipy-pygments.tex]].  A build
+writes these files anew, and the cloud holds the class's words, so keep
+them out of version control as you keep the QR codes.
+
+The pictures need [[graphicx]], which Beamer loads and
+[[beamerarticle]] does not, so a notes document loads it in its
+preamble:
+\begin{minted}{latex}
+\documentclass{article}
+\usepackage{beamerarticle}
+\usepackage{graphicx}
+\end{minted}
+The heat on a pin text needs [[xcolor]], which Beamer and
+[[beamerarticle]] load, and a coloured listing needs the [[Verbatim]]
+environment of [[fancyvrb]], which [[minted]] loads.  Without them the
+notes print text in place of what they cannot show, so a missing
+package never stops the build.
+
+\paragraph{Limits.}  The heat on a pin text falls on the characters the
+way [[mentipy view]] shows it: a pin's position is turned into a line
+and a column of the target, with a tab reaching the next multiple of
+eight columns, as in the browser.  That is exact enough for code, whose
+lines the web form shows as they are, but prose and [[latex]] targets
+wrap on the phone, so their columns are rougher.  A listing uses
+Pygments' default colours, not a deck's [[\setminted{style=...}]].  In
+the default OT1 font encoding a dollar sign in an italic comment prints
+as a pound sign; [[\usepackage[T1]{fontenc}]] avoids it.  [[pdflatex]]
+cannot set every character a student types, so an emoji, or Greek and
+Cyrillic letters, become a question mark in the notes instead of
+stopping the build.
+
+The notes read the answers when the PythonTeX session runs, and by
+default PythonTeX runs a session again only when its code or a file it
+declared as a dependency has changed, or its last run failed.  The
+answer log is no such file, so a rebuild after a lecture keeps the old
+answers.  Build the notes with
+[[pythontex --rerun=always]], or remove PythonTeX's output first, to
+read the latest.
+
+\paragraph{Outside a deck.}  [[mentipy export]] prints the same
+\LaTeX{} for one question, for a document the helpers do not build, or
+to freeze a lecture's answers in a file that later builds cannot
+change:
+\begin{minted}{text}
+mentipy export 1a2b --format latex --since 2026-08-25 > queue-answers.tex
+\end{minted}
+A document then reads it with [[\input{queue-answers.tex}]].
+[[--answers]] and [[--locale]] do what [[notes_answers]] and
+[[locale]] do; [[--picture-dir]] names the directory for the pictures,
+by default the QR directory, and the \LaTeX{} names them by the path as
+given, so give it as the document sees it.  [[--since]] works for the
+JSON and CSV formats too.
 
 \section{Choosing the Respondent URL}
 

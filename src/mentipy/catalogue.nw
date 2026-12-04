@@ -20,6 +20,8 @@ in either of them:
   compiles, and write each label as a LaTeX macro whose default text
   comes from this catalogue, so a deck can still override a single
   label.  They record the locale the slide used with the question.
+  The results they can print into the lecture notes are labelled the
+  same way.
 \item[The web pages] The server renders a question's pages in the
   language its slide recorded, and every other page in the language
   the recorded questions agree on (\cref{sec:agreed-locale}), else in
@@ -98,6 +100,7 @@ MESSAGES: dict[str, tuple[str, ...]] = {
     <<slide messages>>
     <<form messages>>
     <<results messages>>
+    <<notes messages>>
     <<navigation messages>>
     <<error messages>>
 }
@@ -265,6 +268,57 @@ formatting to follow the locale too, which is a separate change.
 ),
 "pins.total": ("Total pins: {n}", "Antal nålar: {n}"),
 "pins.comments": ("Comments", "Kommentarer"),
+@
+
+\subsection{Results in the notes}
+
+The LaTeX helpers can also print a question's results into the lecture
+notes (\cref{sec:results-latex}), for the students reading them as a
+record of what the class answered and for the lecturer looking back.
+Those words are read on paper, long after the lecture, so they are
+whole phrases rather than the terse headings of the results page:
+\enquote{Standard deviation} instead of \enquote{Std}, and a lead line
+that says whose answers follow.  They are separate keys from the
+results page's for that reason, and so that rewording one surface
+cannot change the other.
+
+The lead line counts respondents, and one respondent reads differently
+from several, so it has a key for one, as the pins have.  A mean
+length is a decimal number, which is why its English keeps the plural
+for every [[{n}]].  The words that name what a respondent attached,
+a file or an image, are single nouns: the notes print the name after
+them, and a noun is what both languages put there.
+
+<<notes messages>>=
+"notes.answered": (
+    "How the class answered ({n} responses):",
+    "Så svarade klassen ({n} svar):",
+),
+"notes.answered_one": (
+    "How the class answered (one response):",
+    "Så svarade klassen (ett svar):",
+),
+"notes.respondents": (
+    "Each respondent could choose several options, so the percentages"
+    " are of respondents and add up to more than 100.",
+    "Var och en kunde välja flera alternativ, så procenten räknas på"
+    " antalet svarande och blir mer än 100 tillsammans.",
+),
+"notes.mean": ("Mean {n}", "Medelvärde {n}"),
+"notes.median": ("median {n}", "median {n}"),
+"notes.std": ("standard deviation {n}", "standardavvikelse {n}"),
+"notes.mean_rank": ("Mean rank", "Medelplacering"),
+"notes.ranked_by": ("Ranked by", "Rangordnad av"),
+"notes.mean_length": (
+    "Mean length {n} characters.",
+    "Medellängd {n} tecken.",
+),
+"notes.file": ("file", "fil"),
+"notes.image": ("image", "bild"),
+"notes.words": ("Words counted: {n}.", "Räknade ord: {n}."),
+"notes.distinct": ("Different words: {n}.", "Olika ord: {n}."),
+"notes.pins": ("Pins placed: {n}.", "Utsatta nålar: {n}."),
+"notes.comments": ("Comments on the pins:", "Kommentarer till nålarna:"),
 @
 
 \subsection{Navigation, pacing and the index}
