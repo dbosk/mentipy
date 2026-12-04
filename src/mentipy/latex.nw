@@ -1903,7 +1903,7 @@ def test_every_kind_of_respondent_text_is_made_typesettable(tmp_path):
     assert listed.count("Hej ? ??") == 3
     assert "(\\mentipyanswerfile{}: ü?.py)" in listed
     assert "Hej ? ??" in results_latex(pins, answers=True)
-    table = results_latex(cloud)
+    table = results_latex(cloud, answers=True)
     assert "\\raggedright smörgås? & " in table
     assert "\\raggedright ?-test & " in table
     assert "\U0001f600" not in listed + table and "\u03b1" not in listed + table
@@ -2535,8 +2535,8 @@ def _word_cloud_results_latex(
     distinct = labels("notes.distinct", results["unique_words"])
     rendered = f"\\noindent {words} {distinct}\\par\n"
     pairs = [(str(word), int(count)) for word, count in results["frequencies"]]
-    whole_answers = question.effective_separators() == ""
-    if pairs and (answers or not whole_answers):
+    phrases = question.effective_separators() is not None
+    if pairs and (answers or not phrases):
         rendered += _word_cloud_latex(question, pairs, pictures)
     return rendered
 
@@ -2615,9 +2615,12 @@ The cloud is drawn the way the author chose for the results page, its
 [[render]], so that the notes show the room's picture.  The words are
 the respondents', so for a cloud of whole answers, where each
 \enquote{word} is an answer, they are the respondents' own words and
-follow [[answers]] like an open answer's text (\cref{sec:results-latex});
-a cloud of split words is a count of words, which is a summary, and is
-drawn by default.
+follow [[answers]] like an open answer's text (\cref{sec:results-latex}).
+So do the items of a cloud split at the author's own separators: split
+at commas, \enquote{John Smith is lazy, ok} gives the phrase as the
+student wrote it.  Only a cloud split into single words at the default
+separators is a count of words, which is a summary, and is drawn by
+default.
 
 <<functions>>=
 def _word_cloud_latex(
@@ -2725,7 +2728,8 @@ def _word_cloud_table(pairs: list[tuple[str, int]]) -> str:
 
 The typeset cloud scales the most frequent word to the top of the range
 and the rarest to the bottom, escaping what \LaTeX{} reserves; a comma
-as the only separator keeps those characters inside the words.
+as the only separator keeps those characters inside the words, and
+makes the items phrases, which are drawn when the answers are asked for.
 
 <<test functions>>=
 def _cloud(tmp_path, *values, **options):
@@ -2738,7 +2742,9 @@ def test_a_scaled_cloud_is_typeset_in_proportion(tmp_path):
         tmp_path, "x_y,50%off", "x_y,x{y}z", render="scaled", separators=","
     )
 
-    rendered = results_latex(results, picture_dir=tmp_path / "pics")
+    rendered = results_latex(
+        results, answers=True, picture_dir=tmp_path / "pics"
+    )
 
     assert (
         f"\\ifdefined\\scalebox\n{{\\centering{NOTES_FLOW_LINE_GAP}\n"
@@ -2832,19 +2838,25 @@ def test_a_svg_cloud_is_typeset_without_the_package_or_on_failure(
     assert "Error:" not in warning
 @
 
-A cloud of whole answers shows its counts alone unless the answers are
-asked for, as an open question's list does; a split cloud is drawn
-either way.
+A cloud of whole answers, and one split at the author's own
+separators, show their counts alone unless the answers are asked for,
+as an open question's list does; a cloud split into words at the
+default separators is drawn either way.
 
 <<test functions>>=
 def test_a_cloud_of_whole_answers_is_drawn_only_with_the_answers(tmp_path):
     whole = _cloud(
         tmp_path / "w", "my secret", render="scaled", split_words=False
     )
+    phrases = _cloud(
+        tmp_path / "p", "my secret, ok", render="scaled", separators=","
+    )
     split = _cloud(tmp_path / "s", "my secret", render="scaled")
 
     assert "secret" not in results_latex(whole)
     assert "\\scalebox{1.75}{my secret}" in results_latex(whole, answers=True)
+    assert "secret" not in results_latex(phrases)
+    assert "{my secret}" in results_latex(phrases, answers=True)
     assert "\\scalebox{1.75}{secret}" in results_latex(split)
 @
 
@@ -5405,7 +5417,7 @@ def _notes_snippets(common):
         (lambda **kw: word_cloud("Words?", **kw),
          ["apple pear \U0001f600", "pear plum", "smörgås\u2028\u03b1\u03b2"]),
         (lambda **kw: word_cloud("Typeset?", render="scaled", separators=",",
-                                 **kw),
+                                 notes_answers=True, **kw),
          ["x_y,50%off", "x_y,x{y}z,ünï\U0001f600\x07"]),
         (lambda **kw: pin_image("Where?", "pin.png", allow_comment=True,
                                 notes_answers=True, **kw),

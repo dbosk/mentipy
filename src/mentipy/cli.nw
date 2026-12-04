@@ -720,8 +720,8 @@ def _latex_reference() -> str:
             is no config key for notes_since: the config is per user,
             not per deck, so pass it with a deck's shared keywords.
           notes_answers: print the respondents' own words (open
-            answers, pin comments, whole-answer word clouds) instead of
-            a summary.  None follows config key {NOTES_ANSWERS_CONFIG}.
+            answers, pin comments, word clouds of whole answers or of
+            items split at custom separators) instead of a summary.  None follows config key {NOTES_ANSWERS_CONFIG}.
             Notes are handed out: think before turning it on.
           notes_options: list the choices after the prompt in the notes
             (mc, ranking, scale), for readers who cannot try the poll;

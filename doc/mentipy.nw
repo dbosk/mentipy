@@ -1662,8 +1662,10 @@ print(mc("Which structure suits a queue of print jobs?", options, **common))
 and often published, and a free-text answer can say anything about
 anyone in the room.  The notes therefore summarise by default: counts,
 bars, means, the number of pins.  Open answers, the comments on pins,
-and a word cloud that keeps whole answers instead of splitting them
-into words are printed only with [[notes_answers=True]].  Read what the
+and a word cloud that keeps whole answers or splits them at separators
+of your choosing, such as commas, which leaves phrases as the students
+wrote them, are printed only with [[notes_answers=True]]; a cloud split
+into single words at the default separators is drawn by default.  Read what the
 class wrote before you turn it on for notes that leave your hands.
 
 \paragraph{What each kind shows.}  Every kind begins with the number of
@@ -1672,8 +1674,8 @@ responses, followed by what \cref{tab:notes-results-kinds} lists.
 \begin{table}
   \begin{sidecaption}{%
     What the notes show of each kind of question, by default and with
-    [[notes_answers=True]].  Only the free text of the class, and the
-    words of a cloud of whole answers, waits for the keyword.
+    [[notes_answers=True]].  Only the free text of the class, and a
+    cloud of its whole answers or phrases, waits for the keyword.
   }[tab:notes-results-kinds]
     \footnotesize
     \begin{tabular}{@{}>{\raggedright}p{0.2\linewidth}
@@ -1694,8 +1696,8 @@ responses, followed by what \cref{tab:notes-results-kinds} lists.
       named \\
       Word cloud & The number of words and of different words, and the
       cloud & --- \\
-      Cloud of whole answers & The number of answers and of different
-      ones & The cloud \\
+      Cloud of whole answers or of phrases (own separators) & The number
+      of items and of different ones & The cloud \\
       Pin on image & The number of pins and the heat map over the image
       & The comments \\
       Pin on text & The number of pins and the target with heat under

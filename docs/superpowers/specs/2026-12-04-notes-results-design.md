@@ -339,3 +339,8 @@ seven render subcommands, via `_render_common_kwargs`, for render-built decks.
   give a warning on stderr; a `--since` that `parse_since` cannot read is
   a usage error naming the accepted forms.
 
+- **A cloud split at custom separators counts as phrases.**  Review
+  found that `separators=","` leaves each item as the student wrote it
+  ("john smith is lazy"), so the lecturer chose to gate it like a cloud
+  of whole answers: only a cloud split at the default separators
+  (`effective_separators() is None`) is drawn without `notes_answers`.
