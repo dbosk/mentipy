@@ -1840,7 +1840,7 @@ PDFLATEX_TEXT = frozenset(
     for low, high in PDFLATEX_TEXT_RANGES
     for code in range(low, high + 1)
 )
-RESPONDENT_LINE_BREAKS = frozenset("\u0085  ")
+RESPONDENT_LINE_BREAKS = frozenset("\u0085\u2028\u2029")
 UNSETTABLE_MARK = "?"
 <<functions>>=
 def _typesettable(text: str) -> str:
@@ -1867,13 +1867,13 @@ become line breaks that the blank-line rule can read.
         ("Smörgåsbord, Ærø, ß", "Smörgåsbord, Ærø, ß"),
         ("café – “quoted” €5 ½", "café – “quoted” €5 ½"),
         ("a\tb\r\nc\n\nd", "a\tb\r\nc\n\nd"),
-        ("ok 😀!", "ok ?!"),
-        ("α + β", "? + ?"),
-        ("é", "e?"),
+        ("ok \U0001f600!", "ok ?!"),
+        ("\u03b1 + \u03b2", "? + ?"),
+        ("e\u0301", "e?"),
         ("x\ud800y", "x?y"),
-        ("", "?"),
+        ("\ue000", "?"),
         ("bell\x07 escape\x1b[0m del\x7f c1\x9b", "bell? escape?[0m del? c1?"),
-        ("a  b c\x85d", "a\n\nb\nc\nd"),
+        ("a\u2028\u2028b\u2029c\x85d", "a\n\nb\nc\nd"),
         ("« »", "? ?"),
     ],
 )
@@ -1882,10 +1882,10 @@ def test_respondent_text_keeps_what_pdflatex_can_set(text, expected):
 
 
 def test_every_kind_of_respondent_text_is_made_typesettable(tmp_path):
-    rough = "Hej 😀 α\x07"
+    rough = "Hej \U0001f600 \u03b1\x07"
     open_answers = _answered(
         tmp_path / "open", OpenQuestion("Why?"),
-        rough, f"Text: {rough}\n\nFile ü😀.py:\nprint(1)\n",
+        rough, f"Text: {rough}\n\nFile ü\U0001f600.py:\nprint(1)\n",
         f"![{rough}](https://x.test/a.png)",
     )
     pins = _answered(
@@ -1896,7 +1896,7 @@ def test_every_kind_of_respondent_text_is_made_typesettable(tmp_path):
     cloud = _answered(
         tmp_path / "cloud",
         WordCloudQuestion("Words?", separators=",", render="table"),
-        "smörgås😀,β-test",
+        "smörgås\U0001f600,\u03b2-test",
     )
 
     listed = results_latex(open_answers, answers=True)
@@ -1906,7 +1906,7 @@ def test_every_kind_of_respondent_text_is_made_typesettable(tmp_path):
     table = results_latex(cloud)
     assert "\\raggedright smörgås? & " in table
     assert "\\raggedright ?-test & " in table
-    assert "😀" not in listed + table and "α" not in listed + table
+    assert "\U0001f600" not in listed + table and "\u03b1" not in listed + table
 @
 
 \subsection{Multiple choice}
@@ -5313,13 +5313,13 @@ def _notes_snippets(common):
                                 **kw), NASTY_ANSWERS),
         (lambda **kw: mc("Svenska?", ["Ja", "Nej"], locale="sv", **kw), [0]),
         (lambda **kw: word_cloud("Words?", **kw),
-         ["apple pear 😀", "pear plum", "smörgås\u2028αβ"]),
+         ["apple pear \U0001f600", "pear plum", "smörgås\u2028\u03b1\u03b2"]),
         (lambda **kw: word_cloud("Typeset?", render="scaled", separators=",",
                                  **kw),
-         ["x_y,50%off", "x_y,x{y}z,ünï😀\x07"]),
+         ["x_y,50%off", "x_y,x{y}z,ünï\U0001f600\x07"]),
         (lambda **kw: pin_image("Where?", "pin.png", allow_comment=True,
                                 notes_answers=True, **kw),
-         [[{"x": 0.3, "y": 0.4, "comment": "här 😀 \x07 α"}]]),
+         [[{"x": 0.3, "y": 0.4, "comment": "här \U0001f600 \x07 \u03b1"}]]),
         (lambda **kw: pin_text("Which line?", PIN_TEXT_CONTENT, **kw),
          [[{"x": 0.5, "y": 0.75}]]),
     ]
@@ -5551,7 +5551,7 @@ TYPESETTABLE_DOCUMENTS = (
 @pytest.mark.parametrize("preamble", TYPESETTABLE_DOCUMENTS)
 def test_every_typesettable_character_compiles(tmp_path, preamble):
     text = "".join(sorted(PDFLATEX_TEXT))
-    text += " 😀 \u2028 \x07 αβ"
+    text += " \U0001f600 \u2028 \x07 \u03b1\u03b2"
     rendered = latex_module._open_answer_latex(
         f"{text} `{text}`",
         latex_module._LabelMacros(ENGLISH, NOTES_LABEL_MACROS),

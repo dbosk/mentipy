@@ -49,6 +49,7 @@ import typer
 import typerconf
 
 from mentipy.latex import (
+    NOTES_LABEL_MACROS,
     SLIDE_LABEL_MACROS,
     file_download,
     file_snippet,
@@ -56,6 +57,7 @@ from mentipy.latex import (
     open_text as render_open_question,
     pin_image as render_pin_image_question,
     pin_text as render_pin_text_question,
+    poll_results,
     ranking as render_ranking_question,
     regenerate_qrs,
     forget_served_address,
@@ -108,6 +110,7 @@ from mentipy.store import (
     default_open_command,
     format_timestamp,
     get_setting,
+    parse_since,
     parse_timestamp,
     set_setting,
 )
@@ -304,6 +307,32 @@ RENDER_NEW_RUN_HELP = (
 RENDER_NEW_RUN_OPTION = typer.Option(
     False, "--new-run", help=RENDER_NEW_RUN_HELP
 )
+RENDER_NOTES_RESULTS_OPTION = typer.Option(
+    None,
+    "--notes-results/--no-notes-results",
+    help="Show the class's answers after the prompt in the notes (the"
+    " article layouts). Defaults to config setting"
+    f" {NOTES_RESULTS_CONFIG}.",
+)
+RENDER_NOTES_SINCE_OPTION = typer.Option(
+    None,
+    "--notes-since",
+    help="Count in the notes only the answers recorded from this moment"
+    " on: a date such as 2026-12-01 or a time such as 2026-12-01T10:15.",
+)
+RENDER_NOTES_ANSWERS_OPTION = typer.Option(
+    None,
+    "--notes-answers/--no-notes-answers",
+    help="Quote open answers and pin comments in the notes' results"
+    " instead of summarising them. Defaults to config setting"
+    f" {NOTES_ANSWERS_CONFIG}.",
+)
+RENDER_NOTES_OPTIONS_OPTION = typer.Option(
+    None,
+    "--notes-options/--no-notes-options",
+    help="List the choices after the prompt in the notes. Defaults to"
+    f" config setting {NOTES_OPTIONS_CONFIG}.",
+)
 ENVIRONMENT_OPTION = typer.Option(None, "--env", help=ENVIRONMENT_HELP)
 LAYOUT_OPTION = typer.Option("slide", "--layout", help=LAYOUT_HELP)
 URL_VISIBILITY_OPTION = typer.Option(
@@ -354,7 +383,7 @@ RESULTS_WINDOW_OPTION = typer.Option(
 )
 EXPORT_FORMAT_OPTION = typer.Option(
     "json",
-    help="Output format: json or csv.",
+    help="Output format: json, csv or latex.",
 )
 LIST_FULL_OPTION = typer.Option(
     False,
@@ -375,7 +404,7 @@ LAYOUT_CHOICES = (
     "auto",
 )
 QR_FORMAT_CHOICES = ("png", "svg")
-EXPORT_FORMAT_CHOICES = ("json", "csv")
+EXPORT_FORMAT_CHOICES = ("json", "csv", "latex")
 OPEN_FENCE_CHOICES = (
     "python",
     "javascript",
@@ -552,18 +581,23 @@ The LaTeX reference command is plain text on purpose.  It should be easy to
 page through in a terminal while still naming the helper signatures and the
 config keys that influence authoring.  The reference itself stays in
 English whatever the locale; it lists the slide-label macros a deck may
-define (\cref{sec:slide-labels}) from the same table the helpers use,
-spliced in after the dedent because the wrapped list carries its own
+define (\cref{sec:slide-labels}), and those of the results in the notes
+(\cref{sec:results-latex}), from the same tables the helpers use,
+spliced in after the dedent because the wrapped lists carry their own
 indentation.
 
 <<functions>>=
-def _latex_reference() -> str:
-    label_lines = textwrap.fill(
-        ", ".join(f"\\{name}" for name in SLIDE_LABEL_MACROS.values()),
+def _macro_lines(macros: dict[str, str]) -> str:
+    return textwrap.fill(
+        ", ".join(f"\\{name}" for name in macros.values()),
         width=76,
         initial_indent="      ",
         subsequent_indent="      ",
     )
+
+
+def _latex_reference() -> str:
+    label_lines = _macro_lines(SLIDE_LABEL_MACROS)
     config_lines = "\n".join(
         textwrap.fill(
             f"{key}: {description}",
@@ -580,44 +614,60 @@ def _latex_reference() -> str:
         Use `mentipy.latex` from PythonTeX or another Python block.
 
         Public helpers
-          from `mentipy.latex` import (file_download, file_snippet,
-                                       mc, open_text, pin_image,
-                                       pin_text, question, ranking,
+          from `mentipy.latex` import (Poll, file_download,
+                                       file_snippet, mc, open_text,
+                                       pin_image, pin_text,
+                                       poll_results, question,
+                                       ranking, results_latex,
                                        scale, word_cloud,
                                        write_snippet)
 
           mc(text, options, *, multi=False, next=True, results=None,
              lock=True, context=(), store=None, base_url=None,
              qr_dir=None, qr_format=None, environment=None,
-             show_url=None, layout="slide", locale=None)
+             show_url=None, layout="slide", locale=None,
+             notes_results=None, notes_since=None,
+             notes_answers=None, notes_options=None)
           open_text(text, *, max_chars=280, fence=None, next=True,
              results=None, lock=True, context=(), store=None,
              base_url=None, qr_dir=None, qr_format=None,
-             environment=None, show_url=None, layout="slide", locale=None)
+             environment=None, show_url=None, layout="slide", locale=None,
+             notes_results=None, notes_since=None,
+             notes_answers=None, notes_options=None)
           pin_image(text, image_path, *, max_pins=1,
              allow_comment=False, next=True, results=None, lock=True,
              context=(), store=None, base_url=None, qr_dir=None,
              qr_format=None, environment=None, show_url=None,
-             layout="slide", locale=None)
+             layout="slide", locale=None,
+             notes_results=None, notes_since=None,
+             notes_answers=None, notes_options=None)
           pin_text(text, content, *, language=None, max_pins=1,
              allow_comment=False, next=True, results=None, lock=True,
              context=(), store=None, base_url=None, qr_dir=None,
              qr_format=None, environment=None, show_url=None,
-             layout="slide", locale=None)
+             layout="slide", locale=None,
+             notes_results=None, notes_since=None,
+             notes_answers=None, notes_options=None)
           ranking(text, options, *, top_n=None, next=True,
              results=None, lock=True, context=(), store=None,
              base_url=None, qr_dir=None, qr_format=None,
-             environment=None, show_url=None, layout="slide", locale=None)
+             environment=None, show_url=None, layout="slide", locale=None,
+             notes_results=None, notes_since=None,
+             notes_answers=None, notes_options=None)
           scale(text, *, low=1, high=5, low_label="", high_label="",
              next=True, results=None, lock=True, context=(),
              store=None, base_url=None, qr_dir=None, qr_format=None,
-             environment=None, show_url=None, layout="slide", locale=None)
+             environment=None, show_url=None, layout="slide", locale=None,
+             notes_results=None, notes_since=None,
+             notes_answers=None, notes_options=None)
           word_cloud(text, *, max_chars=280, split_words=True,
              separators=None, min_word_length=3, extra_stop_words=(),
              use_default_stopwords=True, render="svg", next=True,
              results=None, lock=True, context=(), store=None,
              base_url=None, qr_dir=None, qr_format=None,
-             environment=None, show_url=None, layout="slide", locale=None)
+             environment=None, show_url=None, layout="slide", locale=None,
+             notes_results=None, notes_since=None,
+             notes_answers=None, notes_options=None)
           question(question_obj, *, ...) renders a prebuilt Question
              object and is the lower-level helper behind them.
           write_snippet(name, latex, *, directory=None) writes a
@@ -660,6 +710,24 @@ def _latex_reference() -> str:
             (snippet text, download bytes) are part of the question's
             identity: editing them gives a new URL and QR code, while
             labels, languages and file names do not.
+          notes_results: show the class's answers after the prompt in
+            the notes (the article and auto layouts, never the slide):
+            a table, statistics or a picture.  None follows config key
+            {NOTES_RESULTS_CONFIG}.  A question asked twice in a run
+            shows them at its first ask only.
+          notes_since: count only the answers recorded from this moment
+            on, a date, a datetime or text such as 2026-12-01.  There
+            is no config key for notes_since: the config is per user,
+            not per deck, so pass it with a deck's shared keywords.
+          notes_answers: print the respondents' own words (open
+            answers, pin comments, whole-answer word clouds) instead of
+            a summary.  None follows config key {NOTES_ANSWERS_CONFIG}.
+            Notes are handed out: think before turning it on.
+          notes_options: list the choices after the prompt in the notes
+            (mc, ranking, scale), for readers who cannot try the poll;
+            left out when the results are shown.  None follows config
+            key {NOTES_OPTIONS_CONFIG}.
+          None of these is stored or changes the question's hash.
 
         Inline code
           Prompts and options mark code with backtick pairs, as in
@@ -707,6 +775,32 @@ def _latex_reference() -> str:
             The labels:
         @LABEL_MACROS@
 
+        Results in the notes
+          A helper returns a Poll, a str that also carries q.prefix,
+            q.hash and q.question; string operations such as + return a
+            plain str without them.
+          poll_results(target=None, *, store=None, since=None,
+             answers=False, locale=None, qr_dir=None) returns the
+            results as LaTeX, or "" without answers, to place anywhere,
+            such as after the discussion: q = mc(...), print(q), and
+            later print(poll_results(q)).  target is a Poll, a
+            Question, a URL prefix, or None for the question this run
+            registered last.
+          results_latex(results, *, catalogue=ENGLISH, answers=False,
+             picture_dir=None, picture_path=None, image=None) renders
+            the dictionary Store.results returns, which is what both
+            use.  `mentipy export PREFIX --format latex` prints the
+            same.
+          A word cloud and a pin image are drawn as PNG files in the
+            directory of config key {QR_DIR_CONFIG} (Q-<prefix>-cloud.png,
+            Q-<prefix>-heat.png), and a code pin text writes
+            Q-<prefix>-code.tex and mentipy-pygments.tex there.
+            Pictures need \\usepackage{{graphicx}}, which beamerarticle
+            does not load; colours need xcolor and a code listing
+            fancyvrb.  Without them the notes print text instead.
+          The labels are macros as on the slide:
+        @NOTES_MACROS@
+
         Workflow
           1. Call a helper while compiling the document.
           2. The helper registers the question and writes QR assets.
@@ -727,7 +821,9 @@ def _latex_reference() -> str:
 
         Config keys
         """
-    ).rstrip().replace("@LABEL_MACROS@", label_lines) + "\n" + config_lines
+    ).rstrip().replace("@LABEL_MACROS@", label_lines).replace(
+        "@NOTES_MACROS@", _macro_lines(NOTES_LABEL_MACROS)
+    ) + "\n" + config_lines
 @
 
 The render subcommands all expose the same layout, URL, QR, store and
@@ -738,7 +834,9 @@ bodies focused on constructing the right question kind rather than duplicating
 the shared registration/rendering policy.  The web-only context files are
 shared the same way: every question kind takes a context, so the helper turns
 the [[--context]] and [[--context-download]] paths into the authoring helpers'
-items, shown files first.
+items, shown files first.  The notes options (\cref{sec:render-notes}) pass
+through to the helpers' [[notes_*]] keywords, the date read first so that a
+mistyped one stops the command before the store is touched.
 
 A render is a process of its own, and the store marks the deck's live
 sequence by the questions each process registers
@@ -773,7 +871,12 @@ def _render_common_kwargs(
     layout: str,
     locale: str | None = None,
     new_run: bool = False,
+    notes_results: bool | None = None,
+    notes_since: str | None = None,
+    notes_answers: bool | None = None,
+    notes_options: bool | None = None,
 ) -> dict:
+    moment = _since_option(notes_since, option="--notes-since")
     return {
         "store": _render_store(store, new_run=new_run),
         "context": [file_snippet(path) for path in context or ()]
@@ -785,6 +888,10 @@ def _render_common_kwargs(
         "qr_format": qr_format,
         "layout": layout,
         "locale": locale,
+        "notes_results": notes_results,
+        "notes_since": moment,
+        "notes_answers": notes_answers,
+        "notes_options": notes_options,
     }
 @
 
@@ -5350,6 +5457,10 @@ def render_mc(
     store: Optional[str] = STORE_OPTION,
     locale: Optional[str] = RENDER_LOCALE_OPTION,
     new_run: bool = RENDER_NEW_RUN_OPTION,
+    notes_results: Optional[bool] = RENDER_NOTES_RESULTS_OPTION,
+    notes_since: Optional[str] = RENDER_NOTES_SINCE_OPTION,
+    notes_answers: Optional[bool] = RENDER_NOTES_ANSWERS_OPTION,
+    notes_options: Optional[bool] = RENDER_NOTES_OPTIONS_OPTION,
 ):
     """Render a multiple-choice question as LaTeX."""
 
@@ -5373,6 +5484,10 @@ def render_mc(
                 layout=layout,
                 locale=locale,
                 new_run=new_run,
+                notes_results=notes_results,
+                notes_since=notes_since,
+                notes_answers=notes_answers,
+                notes_options=notes_options,
             ),
         )
     )
@@ -5408,6 +5523,10 @@ def render_open(
     store: Optional[str] = STORE_OPTION,
     locale: Optional[str] = RENDER_LOCALE_OPTION,
     new_run: bool = RENDER_NEW_RUN_OPTION,
+    notes_results: Optional[bool] = RENDER_NOTES_RESULTS_OPTION,
+    notes_since: Optional[str] = RENDER_NOTES_SINCE_OPTION,
+    notes_answers: Optional[bool] = RENDER_NOTES_ANSWERS_OPTION,
+    notes_options: Optional[bool] = RENDER_NOTES_OPTIONS_OPTION,
 ):
     """Render an open-text question as LaTeX."""
 
@@ -5431,6 +5550,10 @@ def render_open(
                 layout=layout,
                 locale=locale,
                 new_run=new_run,
+                notes_results=notes_results,
+                notes_since=notes_since,
+                notes_answers=notes_answers,
+                notes_options=notes_options,
             ),
         )
     )
@@ -5550,14 +5673,92 @@ def test_render_decides_whether_a_new_deck_replaces_the_old(tmp_path, flag):
 @
 
 All seven render subcommands take the flag, since a deck may begin with
-any kind of question.
+any kind of question.  The same goes for the notes options below.
 
 <<test functions>>=
-def test_every_render_subcommand_takes_new_run():
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--new-run",
+        "--notes-results",
+        "--notes-since",
+        "--notes-answers",
+        "--notes-options",
+    ],
+)
+def test_every_render_subcommand_takes_the_shared_flag(flag):
     render = typer.main.get_command(cli).commands["render"]
     for name, command in render.commands.items():
         options = {option for param in command.params for option in param.opts}
-        assert "--new-run" in options, name
+        assert flag in options, name
+@
+
+\subsection{The notes options}
+\label{sec:render-notes}
+
+A render-built deck must be able to ask for what a PythonTeX deck gets
+from the helpers' [[notes_*]] keywords (\cref{sec:notes-keywords}), so every
+render subcommand takes them as flags.  A boolean pair defaults to
+[[None]], not to off, so that a deck without the flag follows the config
+key as the helpers do; [[--no-notes-results]] then overrides a key that is
+on.  [[--notes-since]] is read here, by the reading [[export]] uses, so a
+mistyped date is a usage error before anything is registered.  The flags
+change only the notes, never the stored question, so the test reads them
+in the printed LaTeX: the class's answer since the date (the older one is
+cut), and the options where the results are not shown.
+
+<<test functions>>=
+def test_render_threads_the_notes_flags_into_the_notes(tmp_path, monkeypatch):
+    monkeypatch.setenv("MENTIPY_CONFIG", str(tmp_path / "config.json"))
+    store_path = tmp_path / "mentipy.json"
+    common = [
+        "--store", str(store_path),
+        "--base-url", "http://example.test:8080",
+        "--qr-dir", str(tmp_path / DEFAULT_QR_DIR),
+        "--layout", "article",
+    ]
+    asked = ["render", "mc", "Pick one", "Alpha_1", "Beta", *common]
+    store = Store(store_path, min_prefix=4)
+    full_hash = question_hash(MCQuestion("Pick one", ("Alpha_1", "Beta")))
+
+    plain = CliRunner().invoke(cli, asked)
+    _record_at(store, full_hash, 0, "2020-01-01T10:00:00Z")
+    store.record(full_hash, 1)
+    options = CliRunner().invoke(cli, [*asked, "--notes-options"])
+    results = CliRunner().invoke(
+        cli, [*asked, "--notes-results", "--notes-since", "2021-01-01"]
+    )
+    mistyped = CliRunner().invoke(
+        cli, [*asked, "--notes-results", "--notes-since", "soon"]
+    )
+
+    assert plain.exit_code == options.exit_code == results.exit_code == 0
+    assert "Alpha" not in plain.stdout
+    assert "\\item Alpha\\_1" in options.stdout
+    assert "\\mentipyclassansweredone{}" in results.stdout
+    assert "\\item Alpha" not in results.stdout
+    assert mistyped.exit_code != 0
+    assert "--notes-since" in mistyped.output
+
+
+def test_render_notes_answers_quotes_the_answers(tmp_path, monkeypatch):
+    monkeypatch.setenv("MENTIPY_CONFIG", str(tmp_path / "config.json"))
+    store_path = tmp_path / "mentipy.json"
+    asked = [
+        "render", "open", "Comment?",
+        "--store", str(store_path),
+        "--base-url", "http://example.test:8080",
+        "--qr-dir", str(tmp_path / DEFAULT_QR_DIR),
+        "--layout", "article", "--notes-results",
+    ]
+    CliRunner().invoke(cli, asked)
+    Store(store_path).record(question_hash(OpenQuestion("Comment?")), "odd")
+
+    summary = CliRunner().invoke(cli, asked)
+    quoted = CliRunner().invoke(cli, [*asked, "--notes-answers"])
+
+    assert "odd" not in summary.stdout
+    assert "odd" in quoted.stdout
 @
 
 \subsection{Web-only context}
@@ -5680,6 +5881,10 @@ def render_scale(
     store: Optional[str] = STORE_OPTION,
     locale: Optional[str] = RENDER_LOCALE_OPTION,
     new_run: bool = RENDER_NEW_RUN_OPTION,
+    notes_results: Optional[bool] = RENDER_NOTES_RESULTS_OPTION,
+    notes_since: Optional[str] = RENDER_NOTES_SINCE_OPTION,
+    notes_answers: Optional[bool] = RENDER_NOTES_ANSWERS_OPTION,
+    notes_options: Optional[bool] = RENDER_NOTES_OPTIONS_OPTION,
 ):
     """Render a scale question as LaTeX."""
 
@@ -5705,6 +5910,10 @@ def render_scale(
                 layout=layout,
                 locale=locale,
                 new_run=new_run,
+                notes_results=notes_results,
+                notes_since=notes_since,
+                notes_answers=notes_answers,
+                notes_options=notes_options,
             ),
         )
     )
@@ -5784,6 +5993,10 @@ def render_word_cloud(
     store: Optional[str] = STORE_OPTION,
     locale: Optional[str] = RENDER_LOCALE_OPTION,
     new_run: bool = RENDER_NEW_RUN_OPTION,
+    notes_results: Optional[bool] = RENDER_NOTES_RESULTS_OPTION,
+    notes_since: Optional[str] = RENDER_NOTES_SINCE_OPTION,
+    notes_answers: Optional[bool] = RENDER_NOTES_ANSWERS_OPTION,
+    notes_options: Optional[bool] = RENDER_NOTES_OPTIONS_OPTION,
 ):
     """Render a word-cloud question as LaTeX."""
 
@@ -5812,6 +6025,10 @@ def render_word_cloud(
                 layout=layout,
                 locale=locale,
                 new_run=new_run,
+                notes_results=notes_results,
+                notes_since=notes_since,
+                notes_answers=notes_answers,
+                notes_options=notes_options,
             ),
         )
     )
@@ -5951,6 +6168,10 @@ def render_ranking(
     store: Optional[str] = STORE_OPTION,
     locale: Optional[str] = RENDER_LOCALE_OPTION,
     new_run: bool = RENDER_NEW_RUN_OPTION,
+    notes_results: Optional[bool] = RENDER_NOTES_RESULTS_OPTION,
+    notes_since: Optional[str] = RENDER_NOTES_SINCE_OPTION,
+    notes_answers: Optional[bool] = RENDER_NOTES_ANSWERS_OPTION,
+    notes_options: Optional[bool] = RENDER_NOTES_OPTIONS_OPTION,
 ):
     """Render a ranking question as LaTeX."""
 
@@ -5974,6 +6195,10 @@ def render_ranking(
                 layout=layout,
                 locale=locale,
                 new_run=new_run,
+                notes_results=notes_results,
+                notes_since=notes_since,
+                notes_answers=notes_answers,
+                notes_options=notes_options,
             ),
         )
     )
@@ -6054,6 +6279,10 @@ def render_pin_image(
     store: Optional[str] = STORE_OPTION,
     locale: Optional[str] = RENDER_LOCALE_OPTION,
     new_run: bool = RENDER_NEW_RUN_OPTION,
+    notes_results: Optional[bool] = RENDER_NOTES_RESULTS_OPTION,
+    notes_since: Optional[str] = RENDER_NOTES_SINCE_OPTION,
+    notes_answers: Optional[bool] = RENDER_NOTES_ANSWERS_OPTION,
+    notes_options: Optional[bool] = RENDER_NOTES_OPTIONS_OPTION,
 ):
     """Render a pin-on-image question as LaTeX."""
 
@@ -6078,6 +6307,10 @@ def render_pin_image(
                 layout=layout,
                 locale=locale,
                 new_run=new_run,
+                notes_results=notes_results,
+                notes_since=notes_since,
+                notes_answers=notes_answers,
+                notes_options=notes_options,
             ),
         )
     )
@@ -6120,6 +6353,10 @@ def render_pin_text(
     store: Optional[str] = STORE_OPTION,
     locale: Optional[str] = RENDER_LOCALE_OPTION,
     new_run: bool = RENDER_NEW_RUN_OPTION,
+    notes_results: Optional[bool] = RENDER_NOTES_RESULTS_OPTION,
+    notes_since: Optional[str] = RENDER_NOTES_SINCE_OPTION,
+    notes_answers: Optional[bool] = RENDER_NOTES_ANSWERS_OPTION,
+    notes_options: Optional[bool] = RENDER_NOTES_OPTIONS_OPTION,
 ):
     """Render a pin-on-text question as LaTeX."""
 
@@ -6145,6 +6382,10 @@ def render_pin_text(
                 layout=layout,
                 locale=locale,
                 new_run=new_run,
+                notes_results=notes_results,
+                notes_since=notes_since,
+                notes_answers=notes_answers,
+                notes_options=notes_options,
             ),
         )
     )
@@ -8171,7 +8412,72 @@ def test_watch_rejects_a_server_that_is_not_an_http_url(
 
 Exports resolve the supplied prefix once and then serialise the store's result
 shape.  JSON is the lossless format; CSV is the spreadsheet-friendly view for
-raw answer rows.
+raw answer rows.  LaTeX is the view for a document: the table, statistics and
+pictures that the notes show under a poll (\cref{sec:results-latex}), for a
+lecturer who wants a question's answers in a text the helpers do not build,
+such as a report on the course, or frozen in a file that a later build of the
+notes cannot change.  The command prints what [[poll_results]] returns, so the
+two can never disagree; nothing answered prints nothing, which [[\input]]
+takes as well.
+
+[[--since]] serves every format, since keeping one class's answers out of a
+store reused across years matters as much to a spreadsheet as to a document.
+It is read by [[parse_since]], so it takes what [[notes_since=]] takes, and a
+value it cannot read stops the command before anything is printed, naming the
+forms it accepts.  The other options shape only the LaTeX: the respondents' own
+words, the labels' language and where the pictures go.  With another format
+they would change nothing, so they give a warning instead of an error: a
+script that always passes [[--answers]] keeps working when it asks for JSON.
+
+<<constants>>=
+EXPORT_SINCE_HELP = (
+    "Keep only the answers recorded from this moment on: a date such as"
+    " 2026-12-01 (local midnight) or a time such as 2026-12-01T10:15."
+    " Applies to every format."
+)
+EXPORT_ANSWERS_HELP = (
+    "latex only: quote open answers and pin comments instead of"
+    " summarising them. Mind who will read the document."
+)
+EXPORT_LOCALE_HELP = (
+    "latex only: language of the labels, en or sv."
+    f" Defaults to config setting {LOCALE_CONFIG}."
+)
+EXPORT_PICTURE_DIR_HELP = (
+    "latex only: directory where a word cloud's or a pin image's PNG is"
+    " written, named in the LaTeX as given here, so give it as the"
+    f" document sees it. Defaults to config setting {QR_DIR_CONFIG}."
+)
+EXPORT_LATEX_ONLY = ("--answers", "--locale", "--picture-dir")
+@
+
+A moment that does not parse is the user's typing, so it becomes Typer's
+usage error rather than a traceback; the render commands' [[--notes-since]]
+shares the reading.
+
+<<functions>>=
+def _since_option(value: str | None, *, option: str) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        return parse_since(value)
+    except ValueError:
+        raise typer.BadParameter(
+            "give a date such as 2026-12-01 or a time such as"
+            " 2026-12-01T10:15",
+            param_hint=option,
+        ) from None
+
+
+def _warn_of_latex_only_options(given: dict[str, bool]):
+    for option in EXPORT_LATEX_ONLY:
+        if given[option]:
+            typer.echo(
+                f"Warning: {option} applies only to --format latex;"
+                " ignored.",
+                err=True,
+            )
+@
 
 <<cli setup>>=
 @cli.command()
@@ -8181,23 +8487,210 @@ def export(
         autocompletion=_complete_question_prefix,
     ),
     format: str = EXPORT_FORMAT_OPTION,
+    since: Optional[str] = typer.Option(
+        None, "--since", help=EXPORT_SINCE_HELP
+    ),
+    answers: bool = typer.Option(False, "--answers", help=EXPORT_ANSWERS_HELP),
+    locale: Optional[str] = typer.Option(
+        None, "--locale", help=EXPORT_LOCALE_HELP
+    ),
+    picture_dir: Optional[str] = typer.Option(
+        None, "--picture-dir", help=EXPORT_PICTURE_DIR_HELP
+    ),
     store: Optional[str] = STORE_OPTION,
 ):
     """Export answers for ``prefix``."""
 
+    if format not in EXPORT_FORMAT_CHOICES:
+        raise typer.BadParameter(
+            "format must be json, csv or latex", param_hint="--format"
+        )
+    moment = _since_option(since, option="--since")
+    if format != "latex":
+        _warn_of_latex_only_options(
+            {
+                "--answers": answers,
+                "--locale": locale is not None,
+                "--picture-dir": picture_dir is not None,
+            }
+        )
     active_store = _configured_store(store)
     full_hash = _resolve_full_hash(active_store, prefix)
-    results = active_store.results(full_hash)
 
+    if format == "latex":
+        typer.echo(
+            poll_results(
+                full_hash,
+                store=active_store,
+                since=moment,
+                answers=answers,
+                locale=locale,
+                qr_dir=picture_dir,
+            ),
+            nl=False,
+        )
+        return
+
+    results = active_store.results(full_hash, since=moment)
     if format == "json":
         typer.echo(json.dumps(results, ensure_ascii=False, indent=2, sort_keys=True))
-        return
-
-    if format == "csv":
+    else:
         typer.echo(_results_csv(results))
-        return
+@
 
-    raise typer.BadParameter("format must be either 'json' or 'csv'")
+The LaTeX export is tested through the real command line on a real store, one
+flag at a time, by what it prints: the renderer's own tests
+(\cref{sec:results-latex}) cover the tables, so these only show that each flag
+reaches it.  Each test points [[MENTIPY_CONFIG]] at an empty file, since a
+lecturer's configured locale or QR directory would otherwise change what is
+printed.
+
+<<test functions>>=
+def _export(tmp_path, monkeypatch, store, prefix, *flags):
+    monkeypatch.setenv("MENTIPY_CONFIG", str(tmp_path / "config.json"))
+    return CliRunner().invoke(
+        cli, ["export", prefix, "--store", str(store.path), *flags]
+    )
+
+
+def _answered_mc(tmp_path):
+    store = Store(tmp_path / "mentipy.json", min_prefix=4)
+    prefix = store.register(MCQuestion("Pick one", ("Alpha", "Beta")))
+    full_hash = store.resolve(prefix)
+    _record_at(store, full_hash, 0, "2020-01-01T10:00:00Z")
+    store.record(full_hash, 1)
+    return store, prefix
+
+
+def test_export_latex_prints_the_notes_table(tmp_path, monkeypatch):
+    store, prefix = _answered_mc(tmp_path)
+
+    result = _export(
+        tmp_path, monkeypatch, store, prefix, "--format", "latex"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "\\begin{tabular}" in result.stdout
+    assert "Alpha" in result.stdout and "Beta" in result.stdout
+    assert "\\mentipyclassanswered{}" in result.stdout
+
+
+def test_export_since_drops_the_older_answers(tmp_path, monkeypatch):
+    store, prefix = _answered_mc(tmp_path)
+
+    latex = _export(
+        tmp_path, monkeypatch, store, prefix,
+        "--format", "latex", "--since", "2021-01-01",
+    )
+    exported = _export(
+        tmp_path, monkeypatch, store, prefix, "--since", "2021-01-01"
+    )
+
+    assert latex.exit_code == 0, latex.output
+    assert "\\mentipyclassansweredone{}" in latex.stdout
+    assert "\\mentipyclassanswered{}" not in latex.stdout
+    results = json.loads(exported.stdout)
+    assert results["total"] == 1
+    assert results["since"].startswith("2021-01-01T00:00:00")
+
+
+def test_export_rejects_a_since_it_cannot_read(tmp_path, monkeypatch):
+    store, prefix = _answered_mc(tmp_path)
+
+    result = _export(
+        tmp_path, monkeypatch, store, prefix, "--since", "last week"
+    )
+
+    assert result.exit_code != 0
+    assert "2026-12-01T10:15" in result.output
+    assert result.stdout == ""
+
+
+def test_export_quotes_open_answers_only_with_answers(tmp_path, monkeypatch):
+    store = Store(tmp_path / "mentipy.json", min_prefix=4)
+    prefix = store.register(OpenQuestion("Comment?"))
+    store.record(store.resolve(prefix), "quite_unusual words")
+
+    summary = _export(
+        tmp_path, monkeypatch, store, prefix, "--format", "latex"
+    )
+    quoted = _export(
+        tmp_path, monkeypatch, store, prefix,
+        "--format", "latex", "--answers",
+    )
+
+    assert summary.exit_code == 0 and quoted.exit_code == 0
+    assert "unusual" not in summary.stdout
+    assert "quite\\_unusual words" in quoted.stdout
+
+
+def test_export_latex_takes_the_locale(tmp_path, monkeypatch):
+    store, prefix = _answered_mc(tmp_path)
+
+    result = _export(
+        tmp_path, monkeypatch, store, prefix,
+        "--format", "latex", "--locale", "sv",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Så svarade klassen" in result.stdout
+
+
+def test_export_latex_options_warn_with_another_format(tmp_path, monkeypatch):
+    store, prefix = _answered_mc(tmp_path)
+
+    result = _export(
+        tmp_path, monkeypatch, store, prefix,
+        "--format", "csv", "--answers", "--locale", "sv",
+    )
+
+    assert result.exit_code == 0
+    assert "ts,value" in result.stdout
+    assert "--answers applies only to --format latex" in result.stderr
+    assert "--locale applies only to --format latex" in result.stderr
+    assert "--picture-dir" not in result.stderr
+
+
+def test_export_rejects_an_unknown_format(tmp_path, monkeypatch):
+    store, prefix = _answered_mc(tmp_path)
+
+    result = _export(
+        tmp_path, monkeypatch, store, prefix, "--format", "xml"
+    )
+
+    assert result.exit_code != 0
+    assert "json, csv or latex" in result.output
+@
+
+A pin image's heat map is the picture that needs no optional package.  The
+file lands in [[--picture-dir]], resolved like every file Mentipy writes, and
+the LaTeX names it by the same path as given.
+
+<<test functions>>=
+def test_export_latex_draws_its_pictures_in_the_picture_dir(
+    tmp_path, monkeypatch
+):
+    from PIL import Image
+
+    monkeypatch.chdir(tmp_path)
+    buffer = io.BytesIO()
+    Image.new("RGB", (40, 20), "white").save(buffer, format="PNG")
+    store = Store(tmp_path / "mentipy.json", min_prefix=4)
+    store.save_image(buffer.getvalue())
+    prefix = store.register(
+        PinImageQuestion.from_image_bytes("Where?", buffer.getvalue())
+    )
+    store.record(store.resolve(prefix), [{"x": 0.5, "y": 0.5}])
+
+    result = _export(
+        tmp_path, monkeypatch, store, prefix,
+        "--format", "latex", "--picture-dir", "pics",
+    )
+
+    assert result.exit_code == 0, result.output
+    name = f"Q-{prefix}-heat.png"
+    assert f"{{pics/{name}}}" in result.stdout
+    assert Image.open(tmp_path / "pics" / name).size == (40, 20)
 @
 
 \section{URL generation}
@@ -8674,12 +9167,8 @@ def test_latex_command_prints_the_reference_and_all_config_keys():
     result = runner.invoke(cli, ["latex"])
 
     assert result.exit_code == 0
-    assert (
-        "from `mentipy.latex` import (file_download, file_snippet,"
-        in result.output
-    )
-    assert "mc, open_text, pin_image," in result.output
-    assert "pin_text, question, ranking," in result.output
+    assert "file_snippet, mc, open_text," in result.output
+    assert "pin_image, pin_text," in result.output
     assert "write_snippet)" in result.output
     assert "write_snippet(name, latex, *, directory=None)" in result.output
     assert "\\mentipyinput{name}" in result.output
@@ -8716,7 +9205,34 @@ def test_latex_command_prints_the_reference_and_all_config_keys():
     assert "then \\renewcommand works anywhere" in result.output
     assert "\\mentipynumber" in result.output
     assert "`mentipy serve --locale`" in result.output
-    assert 'layout="slide", locale=None)' in result.output
+    assert 'layout="slide", locale=None,' in result.output
+    assert (
+        "notes_results=None, notes_since=None,\n"
+        "     notes_answers=None, notes_options=None)"
+    ) in result.output
+    assert result.output.count("notes_answers=None, notes_options=None)") == 7
+    assert "from `mentipy.latex` import (Poll, file_download," in result.output
+    assert "poll_results, question," in result.output
+    assert "ranking, results_latex," in result.output
+    assert "scale, word_cloud," in result.output
+    assert "Results in the notes" in result.output
+    assert "poll_results(target=None, *, store=None, since=None," in (
+        result.output
+    )
+    assert "results_latex(results, *, catalogue=ENGLISH," in result.output
+    assert "q.hash and q.question; string operations" in result.output
+    for keyword in (
+        "notes_results: show the class's answers",
+        "notes_since: count only the answers",
+        "notes_answers: print the respondents' own words",
+        "notes_options: list the choices",
+    ):
+        assert f"\n  {keyword}" in result.output
+    assert "@NOTES_MACROS@" not in result.output
+    assert "no config key for notes_since" in result.output
+    assert "\\usepackage{graphicx}" in result.output
+    for name in NOTES_LABEL_MACROS.values():
+        assert f"\\{name}" in result.output
     assert "records that language with the" in result.output
     assert "choose en to switch back" in result.output
     assert "every recorded question in" in result.output
