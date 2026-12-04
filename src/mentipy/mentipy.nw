@@ -20,14 +20,17 @@ the small surface we expect PythonTeX users and CLI users to care about.
 
 <<imports>>=
 from mentipy.latex import (
+    Poll,
     file_download,
     file_snippet,
     mc,
     open_text,
     pin_image,
     pin_text,
+    poll_results,
     question,
     ranking,
+    results_latex,
     scale,
     word_cloud,
     write_snippet,
@@ -81,6 +84,9 @@ except metadata.PackageNotFoundError:
 helpers live here too because the CLI and PythonTeX workflows both benefit from
 one obvious import surface when a course repository needs a local virtual
 environment.
+The results of a poll belong there too: a deck that imports its helpers from
+the package root finds [[poll_results]] beside [[mc]], and an author's own
+script can render a store's results with [[results_latex]].
 The base-directory functions belong on the same surface: the companion
 LaTeX package (\cref{chap:sty}) calls [[mentipy.set_base_dir]] through
 the package root, and a book that binds decks sets the base directory
@@ -95,6 +101,7 @@ __all__ = [
     "PinImageQuestion",
     "PinQuestion",
     "PinTextQuestion",
+    "Poll",
     "Question",
     "RankingQuestion",
     "ScaleQuestion",
@@ -111,11 +118,13 @@ __all__ = [
     "open_text",
     "pin_image",
     "pin_text",
+    "poll_results",
     "question",
     "question_from_dict",
     "question_hash",
     "ranking",
     "resolve_path",
+    "results_latex",
     "scale",
     "serve",
     "set_base_dir",
@@ -177,6 +186,9 @@ def test_package_facade_reexports_the_public_api():
     assert ContextDownload.__name__ == "ContextDownload"
     assert callable(file_snippet)
     assert callable(file_download)
+    assert issubclass(Poll, str)
+    assert callable(results_latex)
+    assert callable(poll_results)
     assert __version__ == metadata.version("mentipy")
 @
 
