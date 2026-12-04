@@ -2859,7 +2859,11 @@ does on a white page, then the heat goes over it, and the result is
 plain RGB.  A large photograph would make the notes heavy for nothing
 at the width of a line, so the image is first reduced to at most
 [[NOTES_PICTURE_MAX_SIDE]] pixels a side.  An animated GIF gives its
-first frame.
+first frame.  A photograph whose EXIF tag says how to turn it is turned
+first ([[ImageOps.exif_transpose]]), because the browser shows it turned
+and the respondents' pins are places on what they saw; drawn as stored,
+a phone's portrait photograph would lie on its side under a heat map
+that no longer matches it.
 
 <<constants>>=
 PIN_HEATMAP_BLUR = 0.5
@@ -2869,7 +2873,7 @@ def _heat_map_picture(
     data: bytes, pins: list[Mapping[str, Any]], bins: int
 ) -> Image.Image:
     with Image.open(io.BytesIO(data)) as opened:
-        target = opened.convert("RGBA")
+        target = ImageOps.exif_transpose(opened).convert("RGBA")
     target.thumbnail((NOTES_PICTURE_MAX_SIDE, NOTES_PICTURE_MAX_SIDE))
     width, height = target.size
     overlay = _heat_overlay(pins, bins).resize(
@@ -2907,7 +2911,7 @@ def _blurred(overlay: Image.Image, blur: ImageFilter.Filter) -> Image.Image:
 <<imports>>=
 import io
 
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 @
 
 The picture needs the directory and the image's bytes; without either
@@ -3014,6 +3018,44 @@ def test_the_blur_fades_a_colour_without_darkening_it():
     red, green, blue, alpha = blurred.getpixel((13, 0))
     assert 0 < alpha < 255
     assert (red, green, blue) == pytest.approx((220, 53, 69), abs=10)
+@
+
+A phone stores a photograph as the sensor saw it and an EXIF tag saying
+how to turn it; the browser turns it, so a respondent's pin is a place
+on the turned picture.  This photograph is stored lying on its side,
+200 by 100 pixels, with orientation 6 (a quarter turn clockwise), and
+shows standing, 100 by 200.  A pin a quarter of the way across and
+halfway down what the room saw must be hottest there in the notes too.
+
+<<test functions>>=
+def test_the_heat_map_turns_a_photograph_as_the_browser_does(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MENTIPY_CONFIG", str(tmp_path / "config.json"))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    buffer = io.BytesIO()
+    Image.new("RGB", (200, 100), "white").save(
+        buffer, format="JPEG", exif=exif
+    )
+    data = buffer.getvalue()
+    pin = {"x": 0.25, "y": 0.5}
+    results = _answered(
+        tmp_path / "s",
+        PinImageQuestion.from_image_bytes("Where?", data),
+        [pin], [pin],
+    )
+
+    results_latex(results, picture_dir="pics", image=data)
+
+    picture = Image.open(
+        tmp_path / "pics" / f"Q-{results['url_prefix']}-heat.png"
+    )
+    assert picture.size == (100, 200)
+    x, y = _hottest_pixel(picture)
+    cell = 100 / DEFAULT_HEATMAP_BINS, 200 / DEFAULT_HEATMAP_BINS
+    assert abs(x - 25) <= cell[0] and abs(y - 100) <= cell[1]
 @
 
 No answers give no file at all, and bytes Pillow cannot read give the
