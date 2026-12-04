@@ -1576,6 +1576,109 @@ def test_word_cloud_frequencies_disables_default_stopwords():
     assert counts["cat"] == 1
 @
 
+\subsection{Drawing a cloud}
+\label{sec:wordcloud-drawing}
+
+The results page draws the frequencies as a cloud, and the notes draw
+the same cloud, so the two recipes they share live here with the
+counting.
+
+All the renderers map a frequency to a font size with one helper.  The
+scale is linear rather than logarithmic because the counts of a
+classroom poll (single digits per word, totals in the tens) are too
+small for a logarithm to add resolution: the top word would stand out
+only a little more than the second, and the tail would all look the
+same size.  When every word has the same count, every size is the middle
+of the range, so the cloud reads as uniform rather than pegged to the
+maximum.
+
+<<functions>>=
+def wordcloud_font_scale(
+    counts: list[int],
+    *,
+    min_size: float,
+    max_size: float,
+) -> list[float]:
+    """Return a font size between `min_size` and `max_size` per count.
+
+    The size is linear in the count; equal counts all get the middle
+    of the range.
+    """
+
+    low, high = min(counts), max(counts)
+    if low == high:
+        return [(min_size + max_size) / 2 for _ in counts]
+    span = high - low
+    return [
+        min_size + (count - low) / span * (max_size - min_size)
+        for count in counts
+    ]
+@
+
+When the optional [[wordcloud]] package is installed, it packs the cloud
+instead, and these are the parameters both surfaces give it.  The layout
+must be deterministic, since a live results page redraws it every two
+seconds and the notes are rebuilt for every lecture, so the random seed
+is fixed and the words stay horizontal.  The words are one dark ink,
+because the size is what carries the count.  The background and the
+colour mode are left to the caller, since a page wants a transparent
+cloud over its own background and print a white one.  The mapping is
+read-only because both surfaces share it: a caller that changed it for
+itself would change the other's cloud too.
+
+<<imports>>=
+from types import MappingProxyType
+<<constants>>=
+WORDCLOUD_INK = "#111"
+WORDCLOUD_LAYOUT = MappingProxyType(
+    {
+        "width": 720,
+        "height": 480,
+        "prefer_horizontal": 1.0,
+        "random_state": 0,
+        "color_func": lambda *_args, **_kwargs: WORDCLOUD_INK,
+    }
+)
+@
+
+The size scale is pinned at its two shapes, and the package's layout,
+when it is installed, at the two promises it has to keep: the same
+picture every time, in the ink and the size given.
+
+<<test functions>>=
+
+def test_wordcloud_font_scale_is_linear_between_the_extremes():
+    assert wordcloud_font_scale(
+        [1, 2, 3], min_size=10.0, max_size=20.0
+    ) == [10.0, 15.0, 20.0]
+
+
+def test_wordcloud_font_scale_puts_equal_counts_in_the_middle():
+    assert wordcloud_font_scale(
+        [4, 4], min_size=10.0, max_size=20.0
+    ) == [15.0, 15.0]
+@
+
+<<test functions>>=
+
+def test_wordcloud_layout_is_deterministic_and_inked():
+    wordcloud = pytest.importorskip("wordcloud")
+    frequencies = {"apple": 5, "banana": 3, "cherry": 1}
+
+    def draw():
+        cloud = wordcloud.WordCloud(
+            **WORDCLOUD_LAYOUT, background_color=None, mode="RGBA"
+        )
+        return cloud.generate_from_frequencies(frequencies).to_svg()
+
+    svg = draw()
+
+    assert svg == draw()
+    assert 'width="720"' in svg
+    assert 'height="480"' in svg
+    assert f'fill:{WORDCLOUD_INK}' in svg.replace(" ", "")
+@
+
 \section{Ranking Questions}
 
 A ranking question hands the respondent a set of items and asks for an
@@ -2472,6 +2575,193 @@ def test_pin_heat_color_walks_blue_green_yellow_red():
     assert pin_heat_color(1 / 3) == "#4caf50"
     assert pin_heat_color(2 / 3) == "#ffc107"
     assert pin_heat_color(1.0) == "#dc3545"
+@
+
+\subsection{The image heat map}
+\label{sec:pin-image-heat}
+
+A pin-image result is drawn as a heat map over the target, and every
+surface that draws one, the results page and the notes, must draw the
+same map, so the recipe lives here rather than with either.  It is
+[[bin_pins]], then [[smooth_pin_grid]] with [[PIN_HEATMAP_KERNEL]], then
+the division by the smoothed peak, which [[pin_heat_grid]] does in one
+call.  How fine the grid is stays the caller's choice: it is the
+[[heatmap_bins]] setting, a number of cells per side.  The kernel's
+width is counted in cells too, so the number of bins sets the size of a
+blob and the smoothing together.
+
+Intensity is shown twice, as \emph{colour} on the shared
+blue--green--yellow--red ramp ([[pin_heat_color]]) and as opacity that
+fades towards the edges of a blob, so a hotspot reads as a solid red
+core with a cooler halo over a target that stays visible.  The fade is
+deliberately \emph{slower} than linear: alpha compositing already plays
+down low values to the eye, so a linear fade makes the halo vanish and
+shrinks each hotspot back to a dot.  Raising the intensity to
+[[PIN_HEATMAP_OPACITY_GAMMA]] (a square root) lifts the middle of the
+range, so a cell at half intensity keeps about 70\,\% of the full
+opacity, which keeps the halo visible while the colour ramp stays linear
+and truthful.  Scaling against the busiest cell rather than the number
+of pins keeps the map readable at any number of answers.  Cells below
+[[PIN_HEATMAP_FLOOR]] of the peak are left out: the kernel's tails
+would otherwise give thousands of cells no one can see.  The opacity is
+a number here; each surface writes it in its own form, the page as an
+SVG [[fill-opacity]].
+
+<<constants>>=
+PIN_HEATMAP_KERNEL = (1.0, 2.0, 4.0, 6.0, 4.0, 2.0, 1.0)
+PIN_HEATMAP_MAX_OPACITY = 0.85
+PIN_HEATMAP_OPACITY_GAMMA = 0.5
+PIN_HEATMAP_FLOOR = 0.05
+<<functions>>=
+def pin_heat_opacity(intensity: float) -> float:
+    """Return the opacity of a heat-map cell of intensity in [0, 1]."""
+
+    return PIN_HEATMAP_MAX_OPACITY * intensity ** PIN_HEATMAP_OPACITY_GAMMA
+@
+
+Both heat maps divide by their peak, so one small helper does that.  An
+empty grid, with no pins, has peak zero and divides by one instead,
+which leaves it all zeros.
+
+<<functions>>=
+def _over_the_peak(grid: list[list[float]]) -> list[list[float]]:
+    peak = max(max(row) for row in grid) or 1.0
+    return [[value / peak for value in row] for row in grid]
+
+
+def pin_heat_grid(
+    pins: Iterable[Mapping[str, Any]], bins: int
+) -> list[list[float]]:
+    """Return the image heat map as a `bins` x `bins` grid, row-major.
+
+    Each cell holds the smoothed number of pins there divided by that of
+    the busiest cell, so the values lie in [0, 1] and the peak is 1.
+    """
+
+    grid = smooth_pin_grid(
+        bin_pins(pins, columns=bins, rows=bins), kernel=PIN_HEATMAP_KERNEL
+    )
+    return _over_the_peak(grid)
+@
+
+A lone pin, the emptiest result there is, must come out fully hot at its
+cell with a fainter halo around it, because the division comes after
+the smoothing.  Two pins in one place and one far away show the scale:
+the single pin is half as hot.  And the opacity at half intensity is the
+70\,\% of the full opacity that keeps a halo visible.
+
+<<test functions>>=
+
+def test_pin_heat_grid_puts_a_lone_pin_at_full_intensity():
+    grid = pin_heat_grid([{"x": 0.5, "y": 0.5}], bins=8)
+
+    assert len(grid) == 8
+    assert all(len(row) == 8 for row in grid)
+    assert grid[4][4] == 1.0
+    assert 0.0 < grid[4][3] < 1.0
+    assert max(max(row) for row in grid) == 1.0
+    assert min(min(row) for row in grid) == 0.0
+@
+
+<<test functions>>=
+
+def test_pin_heat_grid_scales_against_the_busiest_cell():
+    pins = [{"x": 0.05, "y": 0.05}] * 2 + [{"x": 0.95, "y": 0.95}]
+
+    grid = pin_heat_grid(pins, bins=32)
+
+    assert grid[1][1] == 1.0
+    assert grid[30][30] == pytest.approx(0.5)
+@
+
+<<test functions>>=
+
+def test_pin_heat_opacity_fades_slower_than_linear():
+    assert pin_heat_opacity(1.0) == pytest.approx(PIN_HEATMAP_MAX_OPACITY)
+    assert pin_heat_opacity(0.5) == pytest.approx(0.601, abs=0.001)
+    assert pin_heat_opacity(0.0) == 0.0
+@
+
+\subsection{The text heat map}
+\label{sec:pin-text-heat}
+
+A pin-text result can do better than a grid over a picture: it can
+show the content itself, the very thing respondents pinned, with heat
+on each character.  The terminal does that ([[mentipy view]] and
+[[watch]]), and so do the notes, so they share how a pin finds its
+character.  The answer form normalises a click against the rendered
+content box, and that box is as wide as the longest line and as tall as
+the number of lines, so multiplying $x$ by the longest line's length and
+$y$ by the number of lines maps a pin back onto about the character it
+was meant for.  The column is approximate, because respondents' fonts
+differ, which is why [[PIN_TEXT_KERNEL]] spreads heat a couple of
+characters along the line, while [[PIN_TEXT_ROW_KERNEL]] stays nearly a
+point across lines: the line survives the round trip reliably, and
+\enquote{which line} is usually what the question asks.  The page
+itself wraps prose and LaTeX content, so their columns are rougher still;
+this is a known limit of both character views.
+
+The lines come back padded with spaces to the width of the grid, so that
+a pin past the end of a short line has a character to land on and the
+heat there still shows.  The heat is divided by its peak as on the
+image, and characters below [[PIN_TEXT_HEAT_FLOOR]] are left plain by
+the callers, since the kernel's tails would otherwise tint the whole
+text faintly.
+
+<<constants>>=
+PIN_TEXT_KERNEL = (1.0, 2.0, 4.0, 2.0, 1.0)
+PIN_TEXT_ROW_KERNEL = (1.0, 4.0, 1.0)
+PIN_TEXT_HEAT_FLOOR = 0.05
+<<functions>>=
+def pin_text_heat(
+    content: str, pins: Iterable[Mapping[str, Any]]
+) -> tuple[list[str], list[list[float]]]:
+    """Return the lines of `content` and the heat of each character.
+
+    The lines are padded with spaces to the longest line's length, and
+    the heat of each character, in [0, 1], is the smoothed number of
+    pins there divided by that of the hottest character.
+    """
+
+    lines = content.splitlines() or [""]
+    columns = max(len(line) for line in lines) or 1
+    grid = smooth_pin_grid(
+        bin_pins(pins, columns=columns, rows=len(lines)),
+        kernel=PIN_TEXT_KERNEL,
+        row_kernel=PIN_TEXT_ROW_KERNEL,
+    )
+    return [line.ljust(columns) for line in lines], _over_the_peak(grid)
+@
+
+A pin on a character makes that character the hottest, its neighbours
+on the line half as hot and the character above it a quarter, which is
+the narrower row kernel at work.  A pin past the end of a short line
+lands on its padding.
+
+<<test functions>>=
+
+def test_pin_text_heat_is_hottest_at_the_pinned_character():
+    lines, heat = pin_text_heat("ab\ncdef", [{"x": 0.3, "y": 0.75}])
+
+    assert lines == ["ab  ", "cdef"]
+    assert lines[1][1] == "d"
+    assert heat[1][1] == 1.0
+    assert heat[1][0] == pytest.approx(0.5)
+    assert heat[0][1] == pytest.approx(0.25)
+    assert max(max(row) for row in heat) == 1.0
+@
+
+<<test functions>>=
+
+def test_pin_text_heat_lands_a_pin_past_a_short_line_on_padding():
+    lines, heat = pin_text_heat(
+        "x = 1\nreturn total", [{"x": 0.95, "y": 0.25}]
+    )
+
+    assert lines[0] == "x = 1       "
+    assert len(lines[0]) == len(lines[1]) == 12
+    assert heat[0][11] == 1.0
+    assert heat[0][4] < PIN_TEXT_HEAT_FLOOR
 @
 
 \section{Canonicalisation}

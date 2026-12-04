@@ -25,7 +25,7 @@ from __future__ import annotations
 @
 
 <<imports>>=
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -223,6 +223,69 @@ SLIDES_COMMAND_CONFIG = "slides_command"
 DEFAULT_SETTINGS[SLIDES_COMMAND_CONFIG] = None
 @
 
+\subsection{What the notes show of a poll}
+\label{sec:notes-settings}
+
+The article side of a deck, its notes, shows a poll's prompt and nothing
+else, so that a reader cannot tell it was a poll.  Three settings let the
+notes show more.  [[notes_results]] adds the answers the class gave after
+the prompt, for students who read the notes as a record of the lecture and
+for the lecturer who compares one year with the next.  [[notes_answers]]
+adds what respondents wrote in their own words, open answers and pin
+comments, which are otherwise summarised by counts alone: the notes are
+read by students, and a verbatim answer can name someone or say more than
+its writer meant to publish.  [[notes_options]] lists a question's choices
+after its prompt, since a reader who cannot try the poll has nothing for
+prose about \enquote{its four options} to point at.  Each is the fallback
+of the helper keyword of the same name, which wins, and each is off by
+default, so notes written before the settings existed stay as they were.
+
+The helpers also take a [[notes_since]] keyword, which keeps one class's
+answers when a store serves several rounds of a course, and it has no
+setting here.  The configuration file belongs to the user, not to a deck
+([[config_path]] below), so one value in it would apply to every deck the
+lecturer builds: set for this autumn's course, it would quietly empty the
+notes of every other course, whose answers are all older, and nothing in
+those notes would say why.  A deck passes it with its shared keywords
+instead, like [[locale=]].
+
+<<constants>>=
+NOTES_RESULTS_CONFIG = "notes_results"
+NOTES_ANSWERS_CONFIG = "notes_answers"
+NOTES_OPTIONS_CONFIG = "notes_options"
+DEFAULT_NOTES_RESULTS = False
+DEFAULT_NOTES_ANSWERS = False
+DEFAULT_NOTES_OPTIONS = False
+DEFAULT_SETTINGS[NOTES_RESULTS_CONFIG] = DEFAULT_NOTES_RESULTS
+DEFAULT_SETTINGS[NOTES_ANSWERS_CONFIG] = DEFAULT_NOTES_ANSWERS
+DEFAULT_SETTINGS[NOTES_OPTIONS_CONFIG] = DEFAULT_NOTES_OPTIONS
+@
+
+The three are booleans, so they join the coercion of [[show_url]] below,
+since [[typerconf]]'s [[--set]] writes [[true]] as text.
+
+<<test functions>>=
+def test_notes_settings_are_off_by_default_and_read_as_booleans(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MENTIPY_CONFIG", str(tmp_path / "config.json"))
+    keys = (NOTES_RESULTS_CONFIG, NOTES_ANSWERS_CONFIG, NOTES_OPTIONS_CONFIG)
+
+    assert [get_setting(key) for key in keys] == [False, False, False]
+    assert {key: list_settings()[key] for key in keys} == {
+        "notes_results": False,
+        "notes_answers": False,
+        "notes_options": False,
+    }
+
+    config = load_config(writeback=True)
+    for key in keys:
+        config.set(key, "true")
+
+    assert [get_setting(key) for key in keys] == [True, True, True]
+    assert "notes_since" not in DEFAULT_SETTINGS
+@
+
 The environment override makes tests cheap and also gives power users a simple
 escape hatch when they want a project-local config file.
 
@@ -274,7 +337,13 @@ def _coerce_setting_value(key: str, value: Any) -> Any:
             return parsed
         return value
 
-    if key in (SHOW_URL_CONFIG, ALLOW_IMAGES_CONFIG):
+    if key in (
+        SHOW_URL_CONFIG,
+        ALLOW_IMAGES_CONFIG,
+        NOTES_RESULTS_CONFIG,
+        NOTES_ANSWERS_CONFIG,
+        NOTES_OPTIONS_CONFIG,
+    ):
         if isinstance(parsed, bool):
             return parsed
         if isinstance(parsed, int):
@@ -981,6 +1050,9 @@ def test_list_settings_gives_every_built_in_key_its_default(
         "host": "0.0.0.0",
         "locale": "en",
         "min_prefix": 4,
+        "notes_answers": False,
+        "notes_options": False,
+        "notes_results": False,
         "open_command": None,
         "pin_heat": "background",
         "port": 8080,
@@ -1673,6 +1745,170 @@ def _start_registration_run(store: Store | None = None):
         _REGISTERED_THIS_RUN.clear()
         return
     store.start_registration_run()
+@
+
+\paragraph{Asking the run.}
+The LaTeX helpers ask the run two questions when they put a poll's
+answers in the notes.  A standalone results helper with no argument
+shows the poll asked last, which is the run's last registration in the
+store, so [[last_registered]] returns it.  And a question asked twice
+shows its answers at its first ask only, since both asks share one pool
+of answers (issue \#94); [[registered_earlier_this_run]] tells a later
+ask from a first one.
+
+The second is a query of its own, asked before the registration, rather
+than a value [[register_noting_repeat]] returns.  That method's second
+value is true at a question's second place only, once per question and
+run, because it exists to warn once; a third ask must show no answers
+either.  Asking before the registration also keeps the answer about the
+places the run had already given the question, which is what
+\enquote{earlier} means, without picking the current registration back
+out of the memory afterwards.
+
+The overlays of a Beamer frame run its code once per overlay, so a
+question registered several times in a row is one place, as it is for
+the links (\cref{sec:live-deck}): the run's trailing registrations of the
+question are set aside before the search.  A question at its first place
+in a frame with overlays therefore shows its answers on every overlay,
+and one at its second place on none.
+
+Both read what [[continue_registration_run]] left for a
+[[mentipy render]] too, which is the store's last question.  So after a
+render, [[last_registered]] is the question it rendered, and no rendered
+question counts as asked before: rendering the store's last question
+again is the same place, and a question further back was never
+registered by the render's process.  A render-built deck that asks a
+question twice thus shows its answers at both asks, as it records no
+repeat for the links either.
+
+Neither takes the store's lock.  They read only the process's memory,
+never the file, and [[register]] replaces a store's list in the map
+whole, so a reader sees the list from before a registration or the one
+from after it.
+
+<<store methods>>=
+def last_registered(self) -> str | None:
+    """Return the full hash this process registered last in this store.
+
+    After `continue_registration_run` that is the store's last question.
+    It is `None` when the run has registered nothing in the store yet.
+    """
+
+    run = _REGISTERED_THIS_RUN.get(self._resolved_path)
+    return run[-1] if run else None
+
+
+def registered_earlier_this_run(self, full_hash: str) -> bool:
+    """Tell if this run has registered `full_hash` at an earlier place.
+
+    Ask before registering the question again.  Registrations in a row
+    are one place, as for the overlays of a frame, so the question
+    registered last counts only if the run also had it before that.
+    """
+
+    run = _REGISTERED_THIS_RUN.get(self._resolved_path, [])
+    end = len(run)
+    while end and run[end - 1] == full_hash:
+        end -= 1
+    return full_hash in run[:end]
+@
+
+Let's verify that the run's last question is kept per store, as the
+links are: two decks registering alternately in one process do not see
+each other's questions, a new [[Store]] object on the same path sees the
+same run, and starting a run in one store leaves the other alone.
+
+<<test functions>>=
+def test_last_registered_is_kept_per_store_path(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    deck_a = Store(tmp_path / "a" / "mentipy.json", min_prefix=4)
+    deck_b = Store(tmp_path / "b" / "mentipy.json", min_prefix=4)
+    first, second = OpenQuestion("First?"), OpenQuestion("Second?")
+    other = OpenQuestion("Other?")
+    _start_registration_run()
+
+    assert deck_a.last_registered() is None
+    deck_a.register(first)
+    deck_b.register(other)
+    deck_a.register(second)
+
+    assert deck_a.last_registered() == question_hash(second)
+    assert deck_b.last_registered() == question_hash(other)
+    again = Store(tmp_path / "a" / "mentipy.json", min_prefix=4)
+    assert again.last_registered() == question_hash(second)
+
+    _start_registration_run(deck_a)
+
+    assert deck_a.last_registered() is None
+    assert deck_b.last_registered() == question_hash(other)
+@
+
+The second query is the one that tells a question asked again.  Overlays
+of one frame are one place, so the question just registered does not
+count as asked before, while one further back does, and so does the
+question at a third place, past a run of overlays at its second.
+
+<<test functions>>=
+def test_registered_earlier_this_run_tells_a_later_ask(tmp_path):
+    store = Store(tmp_path / "mentipy.json", min_prefix=4)
+    x, a, y = OpenQuestion("X?"), OpenQuestion("A?"), OpenQuestion("Y?")
+    _start_registration_run(store)
+    for question in (x, a):
+        store.register(question)
+
+    assert not store.registered_earlier_this_run(question_hash(a))
+    assert not store.registered_earlier_this_run(question_hash(y))
+
+    store.register(a)
+    store.register(y)
+
+    assert store.registered_earlier_this_run(question_hash(a))
+    assert store.registered_earlier_this_run(question_hash(x))
+    assert not store.registered_earlier_this_run(question_hash(y))
+
+    store.register(a)
+    store.register(a)
+
+    assert store.registered_earlier_this_run(question_hash(a))
+
+
+def test_registered_earlier_this_run_forgets_earlier_runs(tmp_path):
+    path = tmp_path / "mentipy.json"
+    store = Store(path, min_prefix=4)
+    a, b = OpenQuestion("A?"), OpenQuestion("B?")
+    _start_registration_run(store)
+    store.register(a)
+    store.register(b)
+    other = Store(tmp_path / "other.json", min_prefix=4)
+    other.register(OpenQuestion("Elsewhere?"))
+
+    _start_registration_run(store)
+
+    assert not store.registered_earlier_this_run(question_hash(a))
+    assert not Store(path).registered_earlier_this_run(question_hash(b))
+    assert other.last_registered() is not None
+@
+
+A render continues the store's run, as if the process had registered its
+last question, so the last question is what [[last_registered]] reports.
+That makes no question a later ask: a re-render of the last question is
+the same place, and one further back was not registered by this process.
+
+<<test functions>>=
+def test_a_continued_run_counts_every_render_as_a_first_ask(tmp_path):
+    store = Store(tmp_path / "mentipy.json", min_prefix=4)
+    a, b = OpenQuestion("A?"), OpenQuestion("B?")
+    _start_registration_run(store)
+    store.register(a)
+    store.register(b)
+    _start_registration_run()
+
+    store.continue_registration_run()
+
+    assert store.last_registered() == question_hash(b)
+    assert not store.registered_earlier_this_run(question_hash(b))
+    assert not store.registered_earlier_this_run(question_hash(a))
 @
 
 \paragraph{Choosing the link.}
@@ -6860,8 +7096,13 @@ one written by an older version, has no start to cut at and falls back
 the same way.
 
 <<store methods>>=
-def results(self, full_hash: str,
-            *, window: str = "all") -> dict[str, Any]:
+def results(
+    self,
+    full_hash: str,
+    *,
+    window: str = "all",
+    since: datetime | date | str | None = None,
+) -> dict[str, Any]:
     """Return aggregated results for ``full_hash``.
 
     The optional ``window`` keyword filters the answer log by recency.
@@ -6869,6 +7110,11 @@ def results(self, full_hash: str,
     ``"hour"`` (the last 60 minutes), ``"day"`` (the last 24 hours),
     and ``"all"`` (default; the entire history).  Unknown values, and
     ``"session"`` before any server start, are treated as ``"all"``.
+
+    The optional ``since`` keeps only the answers recorded at or after
+    that moment, in any form `parse_since` reads.  With a window too,
+    the later of the two cutoffs applies.  ``results["since"]`` gives
+    the moment used as ISO 8601 text, or ``None``.
     """
 
     <<load metadata and apply window filter>>
@@ -6895,7 +7141,12 @@ then those in the log (\cref{sec:answer-log}), and the filter takes the window
 over all of them.  We compute the cutoff once and keep
 answers whose timestamp is at or after it.  A window without a cutoff,
 whether everything was asked for or no cutoff can be found, applies as
-[[\"all\"]].
+[[\"all\"]].  A since (\cref{sec:results-since}) is a second cutoff:
+each of the two removes the answers before it, so together they keep
+the answers after the later one, and [[results]] never has to decide
+which of two the caller meant.  The applied window is settled before the
+since joins in, because it names the window, not the cut: a since
+changes which answers remain but not what [[window]] reports.
 
 <<load metadata and apply window filter>>=
 data = self._data()
@@ -6907,11 +7158,13 @@ all_answers = [
 ]
 
 cutoff = _window_cutoff(data, window)
+applied_window = "all" if cutoff is None else window
+if since is not None:
+    since = parse_since(since)
+    cutoff = since if cutoff is None else max(cutoff, since)
 if cutoff is None:
-    applied_window = "all"
     answers = all_answers
 else:
-    applied_window = window
     answers = [
         answer for answer in all_answers
         if parse_timestamp(answer["ts"]) >= cutoff
@@ -6943,6 +7196,69 @@ def _session_start(data: dict[str, Any]) -> datetime | None:
         return None
 @
 
+\paragraph{Answers since a given moment.}
+\label{sec:results-since}
+
+The windows count back from now or from the server's start, which is what
+a lecture needs.  The notes and the exports look back later, at a store
+that may have served several rounds of a course: a question reused from
+last year has last year's hash, and so last year's answers too.  A
+\emph{since} keeps one class's answers, those recorded at or after a
+moment the author names.
+
+The moment comes from an author typing in a deck or on a command line,
+so [[parse_since]] takes what they naturally write.  A date means the
+start of that day.  A date and time without a zone means the time on
+the clock of the machine that builds, which is how a lecturer thinks of
+the start of a lecture, and how [[format_timestamp]] shows answer times;
+[[astimezone]] attaches the local offset in force at that moment, so a
+date on the other side of a change to summer time still gets its own.
+A moment with a zone is kept as it is: the stored timestamps are parsed
+into aware values, so the comparison is right in any zone.  Since
+Python~3.11, [[datetime.fromisoformat]] reads a date alone as its
+midnight, the [[Z]] suffix and a space for the [[T]], which covers the
+text forms.  Anything else is refused with the forms it takes, because a
+since that silently meant nothing would show every answer ever, which a
+reader of the notes could not tell from the class's answers.  The
+[[datetime]] test comes before the [[date]] test, since a [[datetime]]
+is a [[date]] too.
+
+<<functions>>=
+def parse_since(value: str | date | datetime) -> datetime:
+    """Return the moment `value` names, as an aware datetime.
+
+    `value` is a date, a datetime, or ISO 8601 text of either, such as
+    `2026-12-01` or `2026-12-01T10:15`.  A date means local midnight at
+    its start, a time without a zone is local time, and a time with a
+    zone keeps it.
+    """
+
+    if isinstance(value, str):
+        try:
+            moment = datetime.fromisoformat(value)
+        except ValueError:
+            moment = None
+    elif isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, date):
+        moment = datetime(value.year, value.month, value.day)
+    else:
+        moment = None
+    if moment is None:
+        raise ValueError(
+            f"cannot read {value!r} as a moment: give a date or a datetime,"
+            " or ISO 8601 text such as 2026-12-01 or 2026-12-01T10:15"
+        )
+    if moment.tzinfo is None:
+        moment = moment.astimezone()
+    return moment
+@
+
+The results carry the since they used as ISO 8601 text rather than as a
+[[datetime]], because [[mentipy export]] writes them with [[json.dumps]],
+which has no encoding for one, and [[None]] without a since.
+
+
 The base structure echoes back which window actually applied so HTML
 and JSON consumers can render the right active filter; mismatched values
 have collapsed to [[\"all\"]] before they reach the response.
@@ -6953,6 +7269,7 @@ results = {
     "url_prefix": meta["url_prefix"],
     "question": question.to_dict(),
     "window": applied_window,
+    "since": None if since is None else since.isoformat(),
     "total": len(answers),
     "answers": answers,
 }
@@ -7333,6 +7650,134 @@ def test_results_window_unknown_falls_back_to_all(tmp_path):
     assert garbled["total"] == 1
 @
 
+The since is tested after the windows, first how it reads the forms an
+author writes, then what it cuts.  The tests of reading fix the process's
+time zone to two hours east of UTC, as the test of [[format_timestamp]]
+does, so that local midnight is a known moment wherever they run.
+
+<<test functions>>=
+@pytest.fixture
+def two_hours_east(monkeypatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("tzset is unavailable on this platform")
+    monkeypatch.setenv("TZ", "UTC-2")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_parse_since_reads_a_date_as_local_midnight(two_hours_east):
+    midnight = datetime(2026, 11, 30, 22, 0, tzinfo=timezone.utc)
+
+    assert parse_since("2026-12-01") == midnight
+    assert parse_since(date(2026, 12, 1)) == midnight
+    assert parse_since("2026-12-01").tzinfo is not None
+
+
+def test_parse_since_reads_a_naive_time_as_local(two_hours_east):
+    moment = datetime(2026, 12, 1, 8, 15, tzinfo=timezone.utc)
+
+    assert parse_since("2026-12-01T10:15") == moment
+    assert parse_since("2026-12-01 10:15") == moment
+    assert parse_since(datetime(2026, 12, 1, 10, 15)) == moment
+
+
+def test_parse_since_keeps_a_zone_it_is_given(two_hours_east):
+    utc = parse_since("2026-12-01T10:15Z")
+    east = parse_since(
+        datetime(2026, 12, 1, 10, 15, tzinfo=timezone(timedelta(hours=5)))
+    )
+
+    assert utc == datetime(2026, 12, 1, 10, 15, tzinfo=timezone.utc)
+    assert utc.utcoffset() == timedelta(0)
+    assert east.utcoffset() == timedelta(hours=5)
+
+
+@pytest.mark.parametrize("value", ["yesterday", "", "1.12.2026", 12, None])
+def test_parse_since_refuses_anything_else(value):
+    with pytest.raises(ValueError, match="2026-12-01"):
+        parse_since(value)
+@
+
+A since cut keeps the answers at or after its moment, the answer at the
+moment itself included, as the windows do.  The answers are aged with
+[[_record_at]], and the moment is given with its zone, so the test does
+not depend on the machine's clock or time zone.
+
+<<test functions>>=
+def test_results_since_keeps_the_answers_from_that_moment(tmp_path):
+    store = Store(tmp_path / "mentipy.json", min_prefix=4)
+    full_hash = store.resolve(store.register(OpenQuestion("Why?")))
+    _record_at(store, full_hash, "last year", "2025-12-02T09:00:00Z")
+    _record_at(store, full_hash, "on time", "2026-12-01T00:00:00Z")
+    _record_at(store, full_hash, "this year", "2026-12-02T09:00:00Z")
+
+    results = store.results(
+        full_hash, since=parse_since("2026-12-01T00:00Z")
+    )
+
+    assert _values(store, full_hash) == ["last year", "on time", "this year"]
+    assert [answer["value"] for answer in results["answers"]] == [
+        "on time",
+        "this year",
+    ]
+    assert results["total"] == 2
+    assert results["avg_length"] == pytest.approx(8.0)
+    assert results["window"] == "all"
+    assert results["since"] == "2026-12-01T00:00:00+00:00"
+    assert store.results(full_hash)["since"] is None
+@
+
+With a window as well, each cutoff removes the answers before it, so the
+later one decides.  The two cases below differ only in which of the two
+is later.
+
+<<test functions>>=
+def test_results_since_and_a_window_take_the_later_cutoff(tmp_path):
+    store = Store(tmp_path / "mentipy.json", min_prefix=4)
+    full_hash = store.resolve(store.register(OpenQuestion("Why?")))
+    now = datetime.now(timezone.utc)
+    for value, age in (
+        ("hours ago", timedelta(hours=3)),
+        ("before the break", timedelta(minutes=45)),
+        ("just now", timedelta(seconds=10)),
+    ):
+        stamp = (now - age).isoformat().replace("+00:00", "Z")
+        _record_at(store, full_hash, value, stamp)
+
+    window_later = store.results(
+        full_hash, window="hour", since=now - timedelta(days=2)
+    )
+    since_later = store.results(
+        full_hash, window="day", since=now - timedelta(minutes=20)
+    )
+
+    assert [a["value"] for a in window_later["answers"]] == [
+        "before the break",
+        "just now",
+    ]
+    assert window_later["window"] == "hour"
+    assert [a["value"] for a in since_later["answers"]] == ["just now"]
+    assert since_later["window"] == "day"
+@
+
+[[mentipy export]] writes the results as JSON, so they must stay
+serialisable with a since set.
+
+<<test functions>>=
+def test_results_with_a_since_serialise_as_json(tmp_path):
+    store = Store(tmp_path / "mentipy.json", min_prefix=4)
+    full_hash = store.resolve(store.register(MCQuestion("Pick", ("A", "B"))))
+    store.record(full_hash, 1)
+
+    results = store.results(full_hash, since=date(2026, 1, 1))
+
+    assert json.loads(json.dumps(results))["since"] == results["since"]
+    assert parse_since(results["since"]) == parse_since(date(2026, 1, 1))
+    assert results["counts"] == [0, 1]
+@
+
 For multiple-choice questions we test the new mode and percentage
 fields together with the existing counts contract, so future changes
 cannot silently break either part.
@@ -7470,6 +7915,7 @@ import sys
 import threading
 import time
 import unittest.mock
+from datetime import date
 
 from mentipy.questions import *
 from mentipy.store import *

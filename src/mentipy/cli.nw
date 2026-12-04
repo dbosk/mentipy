@@ -64,7 +64,12 @@ from mentipy.latex import (
     word_cloud as render_word_cloud_question,
 )
 from mentipy.network import resolve_base_url
-from mentipy.questions import bin_pins, pin_heat_color, smooth_pin_grid
+from mentipy.questions import (
+    PIN_TEXT_HEAT_FLOOR,
+    bin_pins,
+    pin_heat_color,
+    pin_text_heat,
+)
 from mentipy.public import PublicExposureError, PublicMode, expose
 from mentipy.server import serve as serve_http
 from mentipy.store import (
@@ -80,6 +85,9 @@ from mentipy.store import (
     LOCALE_CONFIG,
     OPEN_COMMAND_CONFIG,
     MIN_PREFIX_CONFIG,
+    NOTES_ANSWERS_CONFIG,
+    NOTES_OPTIONS_CONFIG,
+    NOTES_RESULTS_CONFIG,
     PUBLIC_BASE_URL_CONFIG,
     PORT_CONFIG,
     QR_DIR_CONFIG,
@@ -133,6 +141,20 @@ CONFIG_KEY_HELP = (
         " sv. mentipy serve --locale overrides it for one run.",
     ),
     (MIN_PREFIX_CONFIG, "Minimum issued hash-prefix length in the store."),
+    (
+        NOTES_ANSWERS_CONFIG,
+        "Quote open answers and pin comments in the notes' results instead"
+        " of summarising them (off by default).",
+    ),
+    (
+        NOTES_OPTIONS_CONFIG,
+        "List a poll's choices after its prompt in the notes (off by default).",
+    ),
+    (
+        NOTES_RESULTS_CONFIG,
+        "Show the class's answers after a poll's prompt in the notes (off by"
+        " default).",
+    ),
     (
         OPEN_COMMAND_CONFIG,
         "Command mentipy present runs to open the admin page; {url} marks"
@@ -1518,20 +1540,15 @@ def _render_terminal_pin_grid(results: dict, *, console: Console):
         console.print(f"|{line}|", highlight=False)
 @
 
-The text view recovers character coordinates from the normalised pins.
-The web form normalises clicks against the rendered content box, and
-that box is exactly as wide as the longest line and as tall as the
-line count, so multiplying $x$ by the longest line's length and $y$ by
-the number of lines maps a pin back onto an approximate character
-cell.  The column is approximate --- respondents' font metrics differ
---- which is why the horizontal kernel spreads heat a couple of
-characters wide, while the row kernel stays nearly a point: the line
-index survives the round trip reliably, and \enquote{which line}
-is usually the question being asked.
+The text view prints the content itself with heat on each character,
+which [[pin_text_heat]] finds from the pins
+(\cref{sec:pin-text-heat}), so that the notes find the same: it pads
+the lines to the width of the grid and spreads the heat a couple of
+characters along a line but hardly across lines.
 
 Each pinned cell is then styled on the shared blue--green--yellow--red
-ramp at its normalised heat; cells below a small floor keep the plain
-terminal style.  The heat lands on the cell \emph{background} by
+ramp at its normalised heat; cells below [[PIN_TEXT_HEAT_FLOOR]] keep
+the plain terminal style.  The heat lands on the cell \emph{background} by
 default: glyphs keep a legible text colour rather than dimming into
 the theme at the cold end of the ramp, and heat over the padding that
 fills each line to the grid width stays visible, so a pin past the
@@ -1544,12 +1561,6 @@ unlike on the HTML pages: colour \emph{is} the heat channel here, and
 code colouring would fight the density signal on the very glyphs the
 lecturer is trying to read.
 
-<<constants>>=
-TERMINAL_PIN_TEXT_KERNEL = (1.0, 2.0, 4.0, 2.0, 1.0)
-TERMINAL_PIN_TEXT_ROW_KERNEL = (1.0, 4.0, 1.0)
-TERMINAL_PIN_HEAT_FLOOR = 0.05
-@
-
 <<functions>>=
 def _render_terminal_pin_text_heatmap(
     question: dict,
@@ -1558,21 +1569,11 @@ def _render_terminal_pin_text_heatmap(
     console: Console,
     pin_heat: str = DEFAULT_PIN_HEAT,
 ):
-    content_lines = str(question["content"]).splitlines() or [""]
-    rows = len(content_lines)
-    columns = max(len(line) for line in content_lines) or 1
-    grid = smooth_pin_grid(
-        bin_pins(results["pins"], columns=columns, rows=rows),
-        kernel=TERMINAL_PIN_TEXT_KERNEL,
-        row_kernel=TERMINAL_PIN_TEXT_ROW_KERNEL,
-    )
-    peak = max(max(row) for row in grid) or 1.0
-
-    for row, line in enumerate(content_lines):
+    lines, heat = pin_text_heat(str(question["content"]), results["pins"])
+    for line, intensities in zip(lines, heat):
         text = Text()
-        for column, character in enumerate(line.ljust(columns)):
-            intensity = grid[row][column] / peak
-            if intensity < TERMINAL_PIN_HEAT_FLOOR:
+        for character, intensity in zip(line, intensities):
+            if intensity < PIN_TEXT_HEAT_FLOOR:
                 text.append(character)
             else:
                 text.append(

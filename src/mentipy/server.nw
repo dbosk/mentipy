@@ -64,6 +64,7 @@ from mentipy.questions import (
     MCQuestion,
     OpenQuestion,
     PIN_COMMENT_MAX_CHARS,
+    PIN_HEATMAP_FLOOR,
     PinImageQuestion,
     PinQuestion,
     PinTextQuestion,
@@ -72,12 +73,14 @@ from mentipy.questions import (
     ScaleQuestion,
     WordCloudQuestion,
     BLANK_LINE,
-    bin_pins,
+    WORDCLOUD_LAYOUT,
     inline_code_spans,
     pin_heat_color,
+    pin_heat_grid,
+    pin_heat_opacity,
     settle_blank_lines,
-    smooth_pin_grid,
     sniff_image_mime,
+    wordcloud_font_scale,
 )
 from mentipy.store import (
     DEFAULT_HEATMAP_BINS,
@@ -3490,31 +3493,9 @@ def _render_wordcloud(
 
 \subsubsection{Font scaling}
 
-All three renderers share one helper that maps a frequency to a font
-size.  We use a linear scale rather than a logarithm because the
-classroom answer counts we expect (single-digit per word, double-digit
-totals) are too small for a log curve to add useful resolution --- the
-top word would dominate visually only marginally over the second, and
-the tail would all look the same size.  When every word has the same
-count we collapse to the middle of the range so the cloud reads as
-uniform rather than pegged to the maximum.
-
-<<functions>>=
-def _wordcloud_font_scale(
-    counts: list[int],
-    *,
-    min_size: float,
-    max_size: float,
-) -> list[float]:
-    low, high = min(counts), max(counts)
-    if low == high:
-        return [(min_size + max_size) / 2 for _ in counts]
-    span = high - low
-    return [
-        min_size + (count - low) / span * (max_size - min_size)
-        for count in counts
-    ]
-@
+All three renderers map a frequency to a font size with
+[[wordcloud_font_scale]], which the notes share; its linear scale, and
+why it is linear, are in \cref{sec:wordcloud-drawing}.
 
 \subsubsection{Table mode}
 
@@ -3554,7 +3535,7 @@ the project does not currently carry.
 <<functions>>=
 def _render_wordcloud_scaled(pairs: list[tuple[str, int]]) -> str:
     counts = [count for _, count in pairs]
-    sizes = _wordcloud_font_scale(counts, min_size=0.9, max_size=2.6)
+    sizes = wordcloud_font_scale(counts, min_size=0.9, max_size=2.6)
     spans = " ".join(
         f'<span class="wordcloud-word" '
         f'style="font-size: {size:.2f}em">{escape(word)}</span>'
@@ -3574,9 +3555,10 @@ optional because it brings in NumPy, Pillow, and Matplotlib; users who
 only need the built-in renderers should not pay that dependency cost.
 
 A live results page refreshes every two seconds, so the package-backed
-layout must be deterministic.  We fix its random seed, keep the words
-horizontal, and normalise the returned SVG fragment so the HTML
-contract stays the same: one inline [[<svg>]] with the
+layout must be deterministic, which the parameters it shares with the
+notes, [[WORDCLOUD_LAYOUT]] (\cref{sec:wordcloud-drawing}), make it.
+The page adds a transparent background and normalises the returned SVG
+fragment so the HTML contract stays the same: one inline [[<svg>]] with the
 [[wordcloud-svg]] CSS hook and an accessible label.  The label is the
 catalogue's word for a word cloud, escaped once by the dispatcher for
 both layouts.
@@ -3633,13 +3615,9 @@ def _render_wordcloud_svg_with_package(
         return None
 
     cloud = module.WordCloud(
-        width=720,
-        height=480,
+        **WORDCLOUD_LAYOUT,
         background_color=None,
         mode="RGBA",
-        color_func=lambda *_args, **_kwargs: "#111",
-        prefer_horizontal=1.0,
-        random_state=0,
     )
     try:
         svg = cloud.generate_from_frequencies(dict(pairs)).to_svg()
@@ -3687,7 +3665,7 @@ def _render_wordcloud_svg_fallback(
     pairs: list[tuple[str, int]], *, label: str
 ) -> str:
     counts = [count for _, count in pairs]
-    sizes = _wordcloud_font_scale(counts, min_size=14.0, max_size=48.0)
+    sizes = wordcloud_font_scale(counts, min_size=14.0, max_size=48.0)
     canvas_width = 720.0
     padding = 16.0
     line_gap = 1.25
@@ -4219,9 +4197,9 @@ coordinates are the answers' normalised coordinates scaled to the
 [[viewBox]], so the overlay lines up with the target at any rendered
 size, which is the whole point of storing normalised pins.
 
-The heatmap follows the shared recipe from the questions module ---
-[[bin_pins]], then [[smooth_pin_grid]], then normalise against the
-\emph{smoothed} peak.  The order matters.  An earlier version
+The heatmap is the shared recipe of \cref{sec:pin-image-heat}:
+[[pin_heat_grid]] bins the pins, smooths the grid and normalises
+against the \emph{smoothed} peak.  The order matters.  An earlier version
 normalised the raw counts and left all smoothing to an SVG gaussian
 blur, which made sparse results nearly invisible: a lecture's first
 half-dozen scattered pins each occupy a single grid cell, and the blur
@@ -4232,20 +4210,11 @@ hot and fully opaque whether six or six hundred pins arrived; the
 remaining SVG blur only softens the blocky cell edges and is too small
 to wash anything out.
 
-Intensity is encoded twice, as \emph{colour} walking the shared
-blue--green--yellow--red ramp ([[pin_heat_color]]) and as opacity
-fading towards the blob edges, so a hotspot reads as a solid red core
-with a cooler halo over a still-visible target.  The opacity fade is
-deliberately \emph{slower} than linear: alpha compositing already
-de-emphasises low values perceptually, so a linear fade makes the halo
-vanish and shrinks each hotspot back to a dot.  Raising the intensity
-to [[PIN_HEATMAP_OPACITY_GAMMA]] (a square root) lifts the mid-range
---- a cell at half intensity keeps about 70\,\% opacity --- which is
-what makes the halo visible while the colour ramp stays linear and
-truthful.  Scaling against the busiest cell rather than the pin total
-keeps the map readable at any response count.  Cells below a small
-floor of the peak are skipped --- the kernel tails would otherwise
-emit thousands of imperceptible rects.
+A cell's colour ([[pin_heat_color]]) and opacity
+([[pin_heat_opacity]]), and the floor below which a cell is left out,
+are part of the same recipe, which also explains them, so that the
+notes draw the map the room saw.  The page writes the opacity as the
+cell's [[fill-opacity]], to two decimals.
 
 The grid resolution is the one knob a lecturer may want to turn, so it
 is a configuration setting ([[heatmap_bins]], threaded in from
@@ -4258,21 +4227,6 @@ blob cover roughly a fifth of the target's width --- comfortably
 visible from the back of a room --- while still separating hotspots a
 quarter-target apart.
 
-<<constants>>=
-PIN_HEATMAP_KERNEL = (1.0, 2.0, 4.0, 6.0, 4.0, 2.0, 1.0)
-PIN_HEATMAP_MAX_OPACITY = 0.85
-PIN_HEATMAP_OPACITY_GAMMA = 0.5
-PIN_HEATMAP_FLOOR = 0.05
-@
-
-<<functions>>=
-def _pin_heat_opacity(intensity: float) -> str:
-    """Return the fill opacity for a heatmap cell intensity in [0, 1]."""
-
-    faded = intensity ** PIN_HEATMAP_OPACITY_GAMMA
-    return f"{PIN_HEATMAP_MAX_OPACITY * faded:.2f}"
-@
-
 <<functions>>=
 def _render_pin_heatmap(
     target: str,
@@ -4280,18 +4234,14 @@ def _render_pin_heatmap(
     *,
     bins: int = DEFAULT_HEATMAP_BINS,
 ) -> str:
-    grid = smooth_pin_grid(
-        bin_pins(pins, columns=bins, rows=bins),
-        kernel=PIN_HEATMAP_KERNEL,
-    )
-    peak = max(max(row) for row in grid) or 1.0
+    grid = pin_heat_grid(pins, bins)
     cells = "".join(
         f'<rect x="{column}" y="{row}" width="1" height="1" '
-        f'fill="{pin_heat_color(value / peak)}" '
-        f'fill-opacity="{_pin_heat_opacity(value / peak)}"/>'
+        f'fill="{pin_heat_color(intensity)}" '
+        f'fill-opacity="{pin_heat_opacity(intensity):.2f}"/>'
         for row, columns in enumerate(grid)
-        for column, value in enumerate(columns)
-        if value / peak >= PIN_HEATMAP_FLOOR
+        for column, intensity in enumerate(columns)
+        if intensity >= PIN_HEATMAP_FLOOR
     )
     return (
         '<div class="pin-wrap">'
