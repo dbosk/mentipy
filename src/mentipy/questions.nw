@@ -2701,6 +2701,28 @@ point across lines: the line survives the round trip reliably, and
 itself wraps prose and LaTeX content, so their columns are rougher still;
 this is a known limit of both character views.
 
+A tab must count as the columns it takes on the page, or every
+character after it is in the wrong column of the grid.  The answer form
+shows code in a [[<pre>]], where a tab is not one column: the CSS Text
+Module\footnote{CSS Text Module Level~3, W3C Candidate Recommendation
+Draft of 14~August 2026, section~4.2, \enquote{Tab Character Size: the
+tab-size property}, and section~4.1.2, \enquote{Phase~II: Trimming and
+Positioning}; \url{https://www.w3.org/TR/css-text-3/}, read on
+4~December 2026.} says that \enquote{each preserved tab is rendered as a
+horizontal shift that lines up the start edge of the next glyph with
+the next tab stop}, that tab stops \enquote{occur at points that are
+multiples of the tab size} from the start of the block, and gives the
+[[tab-size]] property an initial value of 8, counted in widths of a
+space.  The pages set no [[tab-size]] of their own (neither the
+stylesheet nor the Pygments rules name it), so the content is expanded
+with [[str.expandtabs]] at [[PIN_TEXT_TAB_SIZE]] before the grid is
+built, which puts each character in the column a monospaced [[<pre>]]
+gives it.  Until this was done a tab was one column here, so the
+terminal's heat landed beside the characters on a line indented with
+tabs; that was a bug, and the terminal's output for content with tabs
+changes with its fix.  Prose is not shown in a [[<pre>]] and the page
+folds its white space, which is part of the known limit above.
+
 The lines come back padded with spaces to the width of the grid, so that
 a pin past the end of a short line has a character to land on and the
 heat there still shows.  The heat is divided by its peak as on the
@@ -2712,18 +2734,21 @@ text faintly.
 PIN_TEXT_KERNEL = (1.0, 2.0, 4.0, 2.0, 1.0)
 PIN_TEXT_ROW_KERNEL = (1.0, 4.0, 1.0)
 PIN_TEXT_HEAT_FLOOR = 0.05
+PIN_TEXT_TAB_SIZE = 8
 <<functions>>=
 def pin_text_heat(
     content: str, pins: Iterable[Mapping[str, Any]]
 ) -> tuple[list[str], list[list[float]]]:
     """Return the lines of `content` and the heat of each character.
 
-    The lines are padded with spaces to the longest line's length, and
-    the heat of each character, in [0, 1], is the smoothed number of
-    pins there divided by that of the hottest character.
+    Tabs are expanded to the browser's tab stops, every
+    `PIN_TEXT_TAB_SIZE` columns.  The lines are padded with spaces to
+    the longest line's length, and the heat of each character, in
+    [0, 1], is the smoothed number of pins there divided by that of
+    the hottest character.
     """
 
-    lines = content.splitlines() or [""]
+    lines = content.expandtabs(PIN_TEXT_TAB_SIZE).splitlines() or [""]
     columns = max(len(line) for line in lines) or 1
     grid = smooth_pin_grid(
         bin_pins(pins, columns=columns, rows=len(lines)),
@@ -2762,6 +2787,23 @@ def test_pin_text_heat_lands_a_pin_past_a_short_line_on_padding():
     assert len(lines[0]) == len(lines[1]) == 12
     assert heat[0][11] == 1.0
     assert heat[0][4] < PIN_TEXT_HEAT_FLOOR
+@
+
+A tab takes the browser's columns: one at the start of a line indents
+it eight, one after [[return]] reaches the next stop at column 16.  A
+pin in the middle of the page lands on the [[r]], which sits in column 8
+on the page, not on the column a one-column tab would put there.
+
+<<test functions>>=
+
+def test_pin_text_heat_expands_tabs_to_the_browsers_tab_stops():
+    lines, heat = pin_text_heat(
+        "if x:\n\treturn\ta", [{"x": 8.5 / 17, "y": 0.75}]
+    )
+
+    assert lines == ["if x:" + " " * 12, " " * 8 + "return  a"]
+    assert lines[1][8] == "r"
+    assert heat[1][8] == 1.0
 @
 
 \section{Canonicalisation}

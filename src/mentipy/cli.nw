@@ -1715,6 +1715,36 @@ def test_terminal_pin_text_heatmap_can_colour_the_foreground():
     assert "48;2;" not in output
 @
 
+A tab in the content used to be one column of the grid, while rich
+prints it eight wide, so the heat of an indented line sat on the wrong
+characters.  A pin on the [[a]] of a tab-indented line, the ninth
+column on the page, must paint the [[a]] hottest.  Before the fix that
+column was padding at the end of the line, a space, and the [[a]] in
+the grid's second column stayed cold.
+
+<<test functions>>=
+def test_terminal_pin_text_heatmap_counts_a_tab_as_the_browser_does():
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        force_terminal=True,
+        color_system="truecolor",
+        width=80,
+    )
+
+    mentipy.cli._render_terminal_pin_stats(
+        {"kind": "pintext", "content": "\tab\nabcdefghij"},
+        {"pins": [{"x": 0.85, "y": 0.25}], "pin_count": 1},
+        console=console,
+    )
+
+    output = buffer.getvalue()
+    hottest = re.search(r"48;2;220;53;69m([^\x1b]*)", output)
+    assert hottest is not None
+    assert hottest.group(1) == "a"
+    assert "        ab" in _without_ansi(output)
+@
+
 The heading's response count names its window unless it is everything,
 in the words of the results page's filter.  A lecturer who looks at the
 terminal after a restart, or after the break with another window, would
