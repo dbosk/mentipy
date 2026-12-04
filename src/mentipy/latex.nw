@@ -27,7 +27,7 @@ import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import textwrap
-from typing import Any, Iterable, Mapping, Union
+from typing import Any, Callable, Iterable, Mapping, Union
 import warnings
 
 from pygments.lexers import get_lexer_for_filename
@@ -2310,7 +2310,10 @@ when the LaTeX is read from another directory than the one it is run
 from.  The helpers and [[poll_results]] use the QR directory, which a
 build writes into anyway, and the names sit beside the QR code's:
 [[Q-<prefix>-cloud.png]] and [[Q-<prefix>-heat.png]], so the files of
-one question sort together.
+one question sort together.  A code pin text writes a listing there
+too, [[Q-<prefix>-code.tex]], and the style it inputs
+(\cref{sec:results-pin-code}), which is why the class writes text as
+well as pictures.
 The directory is made if it is missing, since [[poll_results]] may be
 the first to write into it.
 
@@ -2319,12 +2322,12 @@ never sees half a file, and a rebuild with the same answers leaves the
 very same file, date and all, so a deck's [[make]] has nothing new to
 react to.  That needs the same bytes for the same answers, which both
 pictures have: the cloud's layout has a fixed seed, and Pillow writes no
-date into a PNG.
+date into a PNG.  The listings are text made from the answers alone.
 
 A call without [[picture_dir]] writes nothing.  The cloud then falls
 back to its typeset form and the image to its count of pins, which keeps
 [[results_latex]] a pure function for a caller that only wants the text.
-A pin text needs no file at all (\cref{sec:results-pin-text}).
+A pin text then gets its typewriter reprint (\cref{sec:results-pin-text}).
 
 The pin image's bytes are an argument too, rather than the store they
 live in: the renderer works on the dictionary of results and nothing
@@ -2354,10 +2357,20 @@ class _Pictures:
         return cls(prefix, Path(directory), Path(include_path), image)
 
     def write(self, kind: str, picture: Image.Image) -> str:
-        name = f"Q-{self.prefix}-{kind}.png"
+        return self._written(
+            f"Q-{self.prefix}-{kind}.png",
+            lambda path: picture.save(path, format="PNG"),
+        )
+
+    def write_text(self, name: str, text: str) -> str:
+        return self._written(
+            name, lambda path: path.write_text(text, encoding="utf-8")
+        )
+
+    def _written(self, name: str, write: Callable[[Path], object]) -> str:
         target = resolve_path(self.directory / name)
         target.parent.mkdir(parents=True, exist_ok=True)
-        write_whole(target, lambda path: picture.save(path, format="PNG"))
+        write_whole(target, write)
         return (self.include_path / name).as_posix()
 
 
@@ -2546,7 +2559,7 @@ def _pin_heat_latex(
     pictures: _Pictures,
 ) -> str:
     if isinstance(question, PinTextQuestion):
-        return _pin_text_heat_latex(question.content, pins)
+        return _pin_text_heat_latex(question, pins, pictures)
     return _pin_image_heat_latex(pins, pictures)
 <<results body of each kind>>=
 if isinstance(question, WordCloudQuestion):
@@ -3030,35 +3043,43 @@ def test_the_heat_map_falls_back_to_the_count(
 \subsection{The heat in a pin text}
 \label{sec:results-pin-text}
 
-A pin text needs no picture: the notes reprint its content in a
-typewriter font with each character on the colour of its heat, as
-[[mentipy view]] does in a terminal, and from the same grid,
-[[pin_text_heat]] (\cref{sec:pin-text-heat}).  The colour is the ramp's
-at the character's intensity, laid on white with the opacity the image
-map would give it, so a hot character is the same red as a hotspot on
-an image; a character below [[PIN_TEXT_HEAT_FLOOR]] stays plain.
+A pin text needs no picture: the notes reprint its content with each
+character on the colour of its heat, as [[mentipy view]] does in a
+terminal, and from the same grid, [[pin_text_heat]]
+(\cref{sec:pin-text-heat}).  The colour is the ramp's at the
+character's intensity, laid on white with the opacity the image map
+would give it, so a hot character is the same red as a hotspot on an
+image; a character below [[PIN_TEXT_HEAT_FLOOR]] stays plain.
 Neighbours of one colour share one box, which keeps the LaTeX short and
 leaves no seams between them.
 
-Each line is a box of its own, [[\mbox]], after [[\noindent]] and ended
-by [[\par]], so a line neither breaks nor stretches, and a character's
-place on the line is its column, as on the grid.  That needs every
-character to keep its width: the code escaping of the slide
-(\cref{sec:inline-code}) does that, with a control space for a space.
-A plain space would not do, since \TeX{} reads a run of them as one,
-and an indentation would shrink to a single column.  A control space is as wide
-as a character of the typewriter font, in a colour box or out of it,
-under OT1 and T1 alike, and so is [[~]]; we keep the control space of
-the slide.  A tab never gets here: [[pin_text_heat]] has expanded it to
-the browser's tab stops, so the notes count its columns as the page
-does.
-The lines are padded to the grid's width, so a pin past the end of a
-short line has a space to colour.  [[\fboxsep]] is zero so that a box is
-as wide as its characters, and a [[\strut]] in each box and each line
-makes the boxes as tall as a line, so the colour of one line meets the
-next.  The content is the lecturer's, so it keeps the rule of the slide
-rather than the respondents' (\cref{sec:respondent-text}).  A long line
-runs past the margin rather than breaking, which would move the columns.
+There are two reprints.  Code, a target whose [[language]] names a
+Pygments lexer, is set as the page shows it, in its syntax colours,
+with the heat under them (\cref{sec:results-pin-code}).  Everything
+else, and code where that listing cannot be made, is set in a plain
+typewriter font, which this section builds.  It is also the fallback
+inside the listing's own guard, so both reprints put each character in
+the column the grid gives it.
+
+Each line of the typewriter reprint is a box of its own, [[\mbox]],
+after [[\noindent]] and ended by [[\par]], so a line neither breaks nor
+stretches, and a character's place on the line is its column, as on
+the grid.  That needs every character to keep its width: the code
+escaping of the slide (\cref{sec:inline-code}) does that, with a control
+space for a space.  A plain space would not do, since \TeX{} reads a
+run of them as one, and an indentation would shrink to a single column.
+A control space is as wide as a character of the typewriter font, in a
+colour box or out of it, under OT1 and T1 alike, and so is [[~]]; we
+keep the control space of the slide.  A tab never gets here:
+[[pin_text_heat]] has expanded it to the browser's tab stops, so the
+notes count its columns as the page does.  The lines are padded to the
+grid's width, so a pin past the end of a short line has a space to
+colour.  [[\fboxsep]] is zero so that a box is as wide as its
+characters, and a [[\strut]] in each box and each line makes the boxes
+as tall as a line, so the colour of one line meets the next.  The
+content is the lecturer's, so it keeps the rule of the slide rather
+than the respondents' (\cref{sec:respondent-text}).  A long line runs
+past the margin rather than breaking, which would move the columns.
 
 [[\colorbox]] with the [[rgb]] model is in both [[color]] and
 [[xcolor]], and Beamer and [[beamerarticle]] load [[xcolor]]; without
@@ -3068,12 +3089,19 @@ either the content is printed plain, under the same guard as a picture.
 import itertools
 <<functions>>=
 def _pin_text_heat_latex(
-    content: str, pins: list[Mapping[str, Any]]
+    question: PinTextQuestion,
+    pins: list[Mapping[str, Any]],
+    pictures: _Pictures,
 ) -> str:
-    lines, heat = pin_text_heat(content, pins)
-    coloured = [_heated_line(line, row) for line, row in zip(lines, heat)]
-    plain = [_code_characters(line) for line in lines]
-    return _guarded("colorbox", _code_lines(coloured), _code_lines(plain))
+    lines, heat = pin_text_heat(question.content, pins)
+    coloured = _code_lines(
+        [_heated_line(line, row) for line, row in zip(lines, heat)]
+    )
+    plain = _code_lines([_escape_latex_code(line) for line in lines])
+    listing = _code_listing(question.language, lines, heat, pictures)
+    if listing is not None:
+        coloured = _guarded("Verbatim", f"\\input{{{listing}}}\n", coloured)
+    return _guarded("colorbox", coloured, plain)
 
 
 def _heated_line(line: str, heat: list[float]) -> str:
@@ -3081,7 +3109,7 @@ def _heated_line(line: str, heat: list[float]) -> str:
     for colour, run in itertools.groupby(
         zip(line, heat), key=lambda cell: _heat_rgb(cell[1])
     ):
-        text = _code_characters("".join(char for char, _ in run))
+        text = _escape_latex_code("".join(char for char, _ in run))
         if colour is None:
             pieces.append(text)
         else:
@@ -3098,10 +3126,6 @@ def _heat_rgb(intensity: float) -> str | None:
         f"{opacity * int(colour[i:i + 2], 16) / 255 + 1 - opacity:.3f}"
         for i in (1, 3, 5)
     )
-
-
-def _code_characters(text: str) -> str:
-    return _escape_latex_code(text)
 
 
 def _code_lines(lines: list[str]) -> str:
@@ -3208,6 +3232,295 @@ def test_every_space_of_the_content_keeps_its_width(tmp_path):
     ]
     assert len(reprinted) == 4
     assert all(" " not in line for line in reprinted)
+@
+
+\subsection{Code in its syntax colours}
+\label{sec:results-pin-code}
+
+The answer form shows a code target highlighted by Pygments
+(\cref{sec:pin-targets}), so the class pinned a coloured program, and
+the notes should show the same program.  Minted would typeset it from
+Pygments too, but we cannot ask a deck to run minted on our output, so
+we do what minted does from Python, where Pygments already is: the
+lexer named by the question's [[language]] reads the content, and
+Pygments' [[LatexFormatter]] writes each token as a command of its
+style, inside fancyvrb's [[Verbatim]] with [[commandchars]] set so that
+the commands are read.  Our tokens are written under the prefix
+[[mentipyPY]] rather than Pygments' default [[PY]], so they can never
+meet the definitions of a deck that uses minted.  The style is
+Pygments' default style; a deck's [[\setminted{style=...}]] is not
+followed.  A [[latex]] target is not code here: the page typesets it
+with pandoc (\cref{sec:pin-targets}), so its source in syntax colours
+would show the reader something the class never saw, and it gets the
+typewriter reprint, like prose.  So does a [[language]] Pygments has no
+lexer for.
+
+The heat goes under the syntax colours.  A token is split where the
+heat changes, and each run of characters of one heat colour is one
+[[\colorbox]] around the commands of its pieces of tokens, so a pinned
+character keeps its token's colour on the hottest background.  The
+lexer reads the very lines of the grid, padding included, joined by
+newlines, so the characters it returns are the grid's, column for
+column; should a lexer ever return other characters, the listing is not
+made and the typewriter reprint stands in.  [[Verbatim]] keeps every
+space, and tabs are already expanded, so the columns stay the grid's
+without the control spaces the typewriter reprint needs.
+
+Two details of [[Verbatim]] shape the colours.  It makes the comma an
+active character, to break ligatures in verbatim text, so a colour
+written as [[\colorbox[rgb]{0.883,0.327,0.380}]] inside it is no longer
+a colour; each heat colour is therefore defined by name before the
+listing, [[\definecolor{mentipyheat0}{rgb}{...}]], in the group that
+holds it.  The colours of the style are unaffected, since they are
+read in the style's definitions, outside the listing.  And
+[[\begin{Verbatim}]] reads the lines that follow it in the input, so it
+cannot stand in the argument of a macro, which has been read already.
+The [[auto]] layout puts the notes in the argument of
+[[\mode<article>]], and a [[Verbatim]] written there ends the build
+with \enquote{Paragraph ended before \texttt{\textbackslash
+FV@BeginScanning} was complete}.  So the listing is a file, written
+beside the pictures as [[Q-<prefix>-code.tex]], and the notes
+[[\input]] it, as a deck inputs the QR sidecars: [[\input]] reads the
+file when it runs, after the argument has been read.  This also makes
+the listing need a directory, so a pure call gets the typewriter
+reprint.
+
+The style's definitions, about a hundred lines, are a second file in
+the same directory, [[mentipy-pygments.tex]], which each listing inputs
+unless [[\mentipyPY]] is defined already, so a document reads them at
+most once.  Pygments writes them as local definitions, and a listing in
+the notes often sits in a frame, and any \LaTeX{} environment is a group, so
+they would be gone at the next frame; we make each top-level
+definition global ([[\gdef]], and [[\global]] before [[\@namedef]]).
+The definitions use [[@]] in their names and set it to a letter
+themselves, which works because the file is read when it is input, not
+as part of an argument.
+
+[[Verbatim]] comes from fancyvrb, and the colours need [[xcolor]] or
+[[color]].  A deck with a code pin text on a slide already uses minted,
+which loads [[fvextra]], and so fancyvrb, and [[xcolor]] unless
+[[color]] is loaded.  The listing is guarded by
+[[\ifdefined\Verbatim]] inside the colour guard, with the typewriter
+reprint as its fallback.  In the OT1 encoding, the default, the italic
+typewriter font has a pound sign where the dollar sign is, so a dollar
+in a comment, which the default style sets in italics, prints as
+\enquote{£}; a deck that loads T1 does not have this.
+
+<<imports>>=
+import pygments
+from pygments.formatters import LatexFormatter
+from pygments.lexers import get_lexer_by_name
+<<constants>>=
+NOTES_PYGMENTS_PREFIX = "mentipyPY"
+NOTES_PYGMENTS_STYLE = "mentipy-pygments.tex"
+<<functions>>=
+def _code_listing(
+    language: str | None,
+    lines: list[str],
+    heat: list[list[float]],
+    pictures: _Pictures,
+) -> str | None:
+    lexer = _notes_lexer(language)
+    if lexer is None or pictures.directory is None:
+        return None
+    cells = _token_cells(lexer, lines)
+    if cells is None:
+        return None
+    style = pictures.write_text(NOTES_PYGMENTS_STYLE, _pygments_style())
+    formatter = LatexFormatter(
+        commandprefix=NOTES_PYGMENTS_PREFIX, nowrap=True
+    )
+    colours: dict[str, str] = {}
+    body = "".join(
+        _listing_line(row, heat_row, formatter, colours) + "\n"
+        for row, heat_row in zip(cells, heat)
+    )
+    names = "".join(
+        f"\\definecolor{{{name}}}{{rgb}}{{{rgb}}}\n"
+        for rgb, name in colours.items()
+    )
+    return pictures.write_text(
+        f"Q-{pictures.prefix}-code.tex",
+        f"\\ifdefined\\{NOTES_PYGMENTS_PREFIX}\\else"
+        f"\\input{{{style}}}\\fi\n"
+        f"{{\\fboxsep=0pt\\relax\n{names}"
+        "\\begin{Verbatim}[commandchars=\\\\\\{\\},fontsize=\\small]\n"
+        f"{body}\\end{{Verbatim}}\n}}\n",
+    )
+@
+
+A lexer is looked up by name.  Pygments strips newlines at the ends of
+a text by default, which would move the lines of a listing that starts
+with an empty line up by one, but the lines come padded to the grid's
+width, so none is empty and there is nothing to strip.  Whatever else
+a lexer might change is caught by the comparison with the grid.
+
+<<functions>>=
+def _notes_lexer(language: str | None) -> Any:
+    if not language or language == "latex":
+        return None
+    try:
+        return get_lexer_by_name(language)
+    except ClassNotFound:
+        return None
+
+
+def _token_cells(
+    lexer: Any, lines: list[str]
+) -> list[list[tuple[str, Any]]] | None:
+    rows: list[list[tuple[str, Any]]] = [[]]
+    for token_type, value in lexer.get_tokens("\n".join(lines) + "\n"):
+        for char in value:
+            if char == "\n":
+                rows.append([])
+            else:
+                rows[-1].append((char, token_type))
+    rows = rows[: len(lines)]
+    if ["".join(char for char, _ in row) for row in rows] != lines:
+        return None
+    return rows
+@
+
+A line is grouped twice: by heat colour into boxes, and within a box by
+token type into the pieces Pygments formats, so that a box holds whole
+commands and a token that the heat cuts becomes two commands of one
+style.
+
+<<functions>>=
+def _listing_line(
+    row: list[tuple[str, Any]],
+    heat: list[float],
+    formatter: LatexFormatter,
+    colours: dict[str, str],
+) -> str:
+    pieces = []
+    for rgb, run in itertools.groupby(
+        zip(row, heat), key=lambda cell: _heat_rgb(cell[1])
+    ):
+        tokens = [
+            (token_type, "".join(char for (char, _), _ in chars))
+            for token_type, chars in itertools.groupby(
+                run, key=lambda cell: cell[0][1]
+            )
+        ]
+        text = pygments.format(tokens, formatter)
+        if rgb is None:
+            pieces.append(text)
+        else:
+            name = colours.setdefault(rgb, f"mentipyheat{len(colours)}")
+            pieces.append(f"\\colorbox{{{name}}}{{\\strut{{}}{text}}}")
+    return "".join(pieces)
+
+
+def _pygments_style() -> str:
+    style = LatexFormatter(
+        commandprefix=NOTES_PYGMENTS_PREFIX
+    ).get_style_defs()
+    style = re.sub(r"^\\def\\", r"\\gdef\\", style, flags=re.M)
+    return re.sub(
+        r"^\\@namedef\{", r"\\global\\@namedef{", style, flags=re.M
+    )
+@
+
+A code target is reprinted from a file beside the pictures.  The
+listing keeps each token's command and lays the heat under it, so the
+pinned [[t]] of [[return]] is a keyword on the hottest background, and
+the names further on keep their colour without heat.  The listing
+loads the style file once, by the path the author gave.
+
+<<test functions>>=
+def _code_pin(tmp_path, content, language, *pins):
+    question = PinTextQuestion(
+        "Where?", content, language=language, max_pins=len(pins) or 1
+    )
+    return _answered(tmp_path, question, list(pins))
+
+
+def test_a_pinned_token_keeps_its_syntax_colour_on_the_heat(tmp_path):
+    results = _code_pin(
+        tmp_path, "x = 1\nreturn total", "python",
+        {"x": 2.5 / 12, "y": 0.75},
+    )
+
+    rendered = results_latex(
+        results, picture_dir=tmp_path / "qr", picture_path=Path("qr")
+    )
+
+    name = f"Q-{results['url_prefix']}-code.tex"
+    assert f"\\ifdefined\\Verbatim\n\\input{{qr/{name}}}\n\\else\n" in rendered
+    listing = (tmp_path / "qr" / name).read_text(encoding="utf-8")
+    assert listing.startswith(
+        "\\ifdefined\\mentipyPY\\else"
+        "\\input{qr/mentipy-pygments.tex}\\fi\n"
+    )
+    hottest = re.search(
+        r"\\definecolor\{(\w+)\}\{rgb\}\{" + re.escape(HOTTEST_ON_WHITE),
+        listing,
+    )
+    assert hottest is not None
+    assert (
+        f"\\colorbox{{{hottest.group(1)}}}{{\\strut{{}}\\mentipyPY{{k}}{{t}}}}"
+        in listing
+    )
+    assert "\\mentipyPY{n}{total}" in listing
+    assert "\\begin{Verbatim}[commandchars=\\\\\\{\\}" in listing
+@
+
+The style is Pygments' own definitions under our prefix, made global so
+that a listing in a frame, which is a group, leaves them for the next.
+A listing keeps the empty lines at its ends, as padding, so the code
+stays on its line.  Text with no lexer to read it keeps the typewriter
+reprint and writes no file: prose, a [[latex]] target, a name Pygments
+does not know, and code in a pure call, which has no directory to write
+to.
+
+<<test functions>>=
+def test_the_style_of_the_listings_is_global(tmp_path):
+    results = _code_pin(tmp_path, "pass", "python", {"x": 0.5, "y": 0.5})
+
+    results_latex(results, picture_dir=tmp_path / "qr")
+
+    style = (tmp_path / "qr" / "mentipy-pygments.tex").read_text()
+    assert "\\gdef\\mentipyPY#1#2{" in style
+    assert "\\global\\@namedef{mentipyPY@tok@k}" in style
+    assert not any(
+        line.startswith(("\\def", "\\@namedef", "\\let"))
+        for line in style.splitlines()
+    )
+
+
+def test_a_listing_keeps_the_empty_lines_at_the_ends(tmp_path):
+    results = _code_pin(
+        tmp_path, "\nx = 1\n\n", "python", {"x": 0.5, "y": 0.5}
+    )
+
+    rendered = results_latex(results, picture_dir=tmp_path / "qr")
+
+    listing = tmp_path / "qr" / f"Q-{results['url_prefix']}-code.tex"
+    assert "\\input{" in rendered
+    body = listing.read_text().split("]\n", 1)[1]
+    lines = body.split("\\end{Verbatim}")[0].splitlines()
+    assert len(lines) == 3
+    assert "\\mentipyPY{n}{x}" in lines[1]
+
+
+@pytest.mark.parametrize(
+    "language, directory",
+    [(None, "qr"), ("latex", "qr"), ("no-such-lexer", "qr"),
+     ("python", None)],
+)
+def test_text_without_a_listing_keeps_the_typewriter(
+    tmp_path, language, directory
+):
+    results = _code_pin(tmp_path, "ab\ncdef", language, {"x": 0.3, "y": 0.75})
+
+    rendered = results_latex(
+        results, picture_dir=directory and tmp_path / directory
+    )
+
+    assert "Verbatim" not in rendered
+    assert f"\\colorbox[rgb]{{{HOTTEST_ON_WHITE}}}{{\\strut d}}" in rendered
+    assert not (tmp_path / "qr").exists()
 @
 
 The labels come from the catalogue of the caller's choosing, Swedish
@@ -5091,13 +5404,14 @@ def test_compiled_notes_show_the_results_and_the_slides_do_not(
 @
 
 The reprinted pin text must keep its columns on the page, under both
-font encodings a deck may choose.  The test measures them where they
-are drawn: [[pdftotext -bbox]] gives each word's left and right edge,
-and a column is a third of the width of [[def]].  The tab before
-[[return]] is eight columns, and the two spaces before [[#]] are two.
-Its [[-layout]] text is no measure, since it guesses spaces from the
-gaps: on a page whose boxes put [[#]] exactly two columns after [[x]],
-it printed one space between them.
+font encodings a deck may choose, in the typewriter reprint and in the
+listing of code, which the log shows was read.  The test measures them
+where they are drawn: [[pdftotext -bbox]] gives each word's left and
+right edge, and a column is a third of the width of [[def]].  The tab
+before [[return]] is eight columns, and the two spaces before [[#]] are
+two.  Its [[-layout]] text is no measure, since it guesses spaces from
+the gaps: on a page whose boxes put [[#]] exactly two columns after
+[[x]], it printed one space between them.
 
 <<test functions>>=
 def _word_boxes(pdf):
@@ -5115,13 +5429,19 @@ def _word_boxes(pdf):
     ]
 
 
+def _unwrapped_log(directory, name):
+    log = (directory / f"{name}.log").read_text(errors="replace")
+    return re.sub(r"(?m)^(.{79})\n", r"\1", log)
+
+
 @needs_pdflatex
 @pytest.mark.parametrize("encoding", ["OT1", "T1"])
+@pytest.mark.parametrize("language", [None, "python"])
 def test_compiled_pin_text_keeps_its_columns(
-    tmp_path, monkeypatch, encoding
+    tmp_path, monkeypatch, encoding, language
 ):
     common = _label_test_setup(tmp_path, monkeypatch)
-    auto = dict(layout="auto", **common)
+    auto = dict(layout="auto", language=language, **common)
     poll = pin_text("Which line?", PIN_TEXT_CONTENT, **auto)
     common["store"].record(poll.hash, [{"x": 0.5, "y": 0.75}])
     _start_registration_run(common["store"])
@@ -5132,9 +5452,12 @@ def test_compiled_pin_text_keeps_its_columns(
     _built_text(
         tmp_path, "columns", [snippet],
         preamble=f"\\documentclass{{article}}\n"
-        f"\\usepackage[{encoding}]{{fontenc}}\n\\usepackage{{beamerarticle}}",
+        f"\\usepackage[{encoding}]{{fontenc}}\n\\usepackage{{beamerarticle}}"
+        "\n\\usepackage{fancyvrb}",
     )
 
+    listed = f"Q-{poll.prefix}-code.tex" in _unwrapped_log(tmp_path, "columns")
+    assert listed == (language is not None)
     words = _word_boxes(tmp_path / "columns.pdf")
     texts = [text for text, _, _ in words]
     at = max(
@@ -5146,6 +5469,44 @@ def test_compiled_pin_text_keeps_its_columns(
     column = (define[2] - define[1]) / 3
     assert (line[1] - define[1]) / column == pytest.approx(8, abs=0.1)
     assert (comment[1] - x[2]) / column == pytest.approx(2, abs=0.1)
+@
+
+Two code pin texts in one document, one in each layout that writes
+notes, read the style once between them.  The slides are not built
+here: a code target on a slide is a [[minted]] environment, which needs
+the package, its shell escape and a fragile frame, and the slide's
+branch is the same with or without the notes keywords, which the tests
+of the keywords check.
+
+<<test functions>>=
+@needs_pdflatex
+def test_code_pin_texts_read_their_style_once(tmp_path, monkeypatch):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    asked = [
+        dict(layout="auto", content=PIN_TEXT_CONTENT),
+        dict(layout="article", content="while True:\n    pass\n"),
+    ]
+    for kw in asked:
+        poll = pin_text("Which line?", language="python", **kw, **common)
+        common["store"].record(poll.hash, [{"x": 0.5, "y": 0.75}])
+    _start_registration_run(common["store"])
+    snippets = [
+        pin_text(
+            "Which line?", language="python", notes_results=True,
+            **kw, **common,
+        )
+        for kw in asked
+    ]
+
+    _built_text(
+        tmp_path, "notes", snippets,
+        preamble="\\documentclass{article}\n\\usepackage{beamerarticle}"
+        "\n\\usepackage{fancyvrb}",
+    )
+
+    notes = _unwrapped_log(tmp_path, "notes")
+    assert notes.count(latex_module.NOTES_PYGMENTS_STYLE) == 1
+    assert notes.count("-code.tex") == 2
 @
 
 A document without [[graphicx]] and [[xcolor]], a plain [[article]],

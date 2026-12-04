@@ -2701,19 +2701,18 @@ point across lines: the line survives the round trip reliably, and
 itself wraps prose and LaTeX content, so their columns are rougher still;
 this is a known limit of both character views.
 
-A tab must count as the columns it takes on the page, or every
-character after it is in the wrong column of the grid.  The answer form
-shows code in a [[<pre>]], where a tab is not one column: the CSS Text
-Module\footnote{CSS Text Module Level~3, W3C Candidate Recommendation
-Draft of 14~August 2026, section~4.2, \enquote{Tab Character Size: the
-tab-size property}, and section~4.1.2, \enquote{Phase~II: Trimming and
-Positioning}; \url{https://www.w3.org/TR/css-text-3/}, read on
-4~December 2026.} says that \enquote{each preserved tab is rendered as a
-horizontal shift that lines up the start edge of the next glyph with
-the next tab stop}, that tab stops \enquote{occur at points that are
-multiples of the tab size} from the start of the block, and gives the
-[[tab-size]] property an initial value of 8, counted in widths of a
-space.  The pages set no [[tab-size]] of their own (neither the
+A tab must count as the columns it takes on the page, or every character
+after it is in the wrong column of the grid.  The answer form shows code
+in a [[<pre>]], where a tab is not one column but reaches the next tab
+stop, and CSS spaces the stops by its [[tab-size]] property (CSS Text
+Module Level~3, section~4.2).  We measured what a browser does with it,
+in headless Chromium 157 on 4~December 2026, with monospaced [[<pre>]]
+boxes laid out as inline blocks, so that each box is as wide as its
+text: the computed [[tab-size]] was 8, a tab followed by [[x]] was as
+wide as eight spaces followed by [[x]] (70.5~pixels, against 7.8 for the
+[[x]] alone), and so was [[ab]], a tab and [[x]], which shows that a tab
+stops at the next multiple of eight columns rather than adding
+eight.  The pages set no [[tab-size]] of their own (neither the
 stylesheet nor the Pygments rules name it), so the content is expanded
 with [[str.expandtabs]] at [[PIN_TEXT_TAB_SIZE]] before the grid is
 built, which puts each character in the column a monospaced [[<pre>]]
