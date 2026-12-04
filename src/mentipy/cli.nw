@@ -8444,9 +8444,11 @@ EXPORT_LOCALE_HELP = (
     f" Defaults to config setting {LOCALE_CONFIG}."
 )
 EXPORT_PICTURE_DIR_HELP = (
-    "latex only: directory where a word cloud's or a pin image's PNG is"
-    " written, named in the LaTeX as given here, so give it as the"
-    f" document sees it. Defaults to config setting {QR_DIR_CONFIG}."
+    "latex only: directory where the files the LaTeX reads are written"
+    " (a word cloud's or a pin image's PNG, a code pin text's listing and"
+    " mentipy-pygments.tex), named in the LaTeX as given here, so give it"
+    " as the document sees it. Defaults to config setting"
+    f" {QR_DIR_CONFIG}."
 )
 EXPORT_LATEX_ONLY = ("--answers", "--locale", "--picture-dir")
 @

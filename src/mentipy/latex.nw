@@ -2082,6 +2082,18 @@ def test_scale_results_have_every_value_and_the_statistics(tmp_path):
     ) in rendered
 @
 
+Results read back from JSON, as [[mentipy export]] writes them, have
+the values as text and must give the same table.
+
+<<test functions>>=
+def test_scale_results_read_back_from_json_render_the_same(tmp_path):
+    results = _answered(tmp_path, ScaleQuestion("Pace?"), 1, 2, 2, 5)
+
+    read_back = json.loads(json.dumps(results))
+
+    assert results_latex(read_back) == results_latex(results)
+@
+
 \subsection{Rankings}
 
 A ranking is a row per option in the class's order, best first, with the
@@ -4970,7 +4982,11 @@ result is new text that is no longer the question's LaTeX.  [[str]]
 subclasses cannot have non-empty slots, so the attributes live in the
 instance dictionary, behind read-only properties.  The warning that
 prefixes a repeated question's LaTeX (\cref{sec:a-repeat-warns}) stays
-part of the string, as it was.
+part of the string, as it was.  A plain [[str]] can be copied and
+pickled, and a [[Poll]] must be too: [[copy]] and [[pickle]] rebuild a
+[[str]] subclass by calling it with the string alone, which the
+keyword-only attributes refuse, so [[__reduce__]] names
+[[_rebuilt_poll]], which takes them positionally.
 
 <<functions>>=
 class Poll(str):
@@ -5004,6 +5020,17 @@ class Poll(str):
     def question(self) -> Question:
         """The question as registered."""
         return self._question
+
+    def __reduce__(self):
+        return _rebuilt_poll, (
+            str(self), self._prefix, self._hash, self._question
+        )
+
+
+def _rebuilt_poll(
+    latex: str, prefix: str, full_hash: str, question: Question
+) -> Poll:
+    return Poll(latex, prefix=prefix, full_hash=full_hash, question=question)
 @
 
 The [[Poll]] is the same LaTeX as before, for a question asked once and
@@ -5031,6 +5058,27 @@ def test_a_helper_returns_a_poll_with_the_same_latex(tmp_path, monkeypatch):
     assert type(first + "!") is str and type(first.strip()) is str
     with pytest.raises(AttributeError):
         first.prefix = "other"
+@
+
+A plain [[str]] could be copied and pickled, so a deck that caches its
+polls or copies a list of them must keep working: each way gives back a
+[[Poll]] with the same LaTeX and the same question.
+
+<<test functions>>=
+def test_a_poll_survives_copying_and_pickling(tmp_path, monkeypatch):
+    common = _label_test_setup(tmp_path, monkeypatch)
+    poll = open_text("Why?", layout="article", show_url=False, **common)
+
+    copies = [copy.copy(poll), copy.deepcopy(poll)] + [
+        pickle.loads(pickle.dumps(poll, protocol))
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1)
+    ]
+
+    for duplicate in copies:
+        assert type(duplicate) is Poll and duplicate == poll
+        assert (duplicate.prefix, duplicate.hash, duplicate.question) == (
+            poll.prefix, poll.hash, poll.question
+        )
 @
 
 \subsection{Results and options in the notes}
@@ -8767,12 +8815,14 @@ def test_write_snippet_writes_under_the_base_dir(book, tmp_path):
 
 <<test [[latex.py]]>>=
 from datetime import date
+import copy
 import hashlib
 import html
 import io
 import json
 import logging
 import os
+import pickle
 import re
 import shutil
 import subprocess
